@@ -90,6 +90,7 @@ export type RobinhoodSwapRequest = {
   walletAddress: string;
   encryptedPrivateKey: string;
   dryRun: boolean;
+  minimumOutputAmount?: bigint;
 };
 
 export type RobinhoodSwapResult = { dryRun: boolean; signature?: string; requestId?: string; outputAmount?: string };
@@ -136,12 +137,17 @@ export async function executeRobinhoodSwap(request: RobinhoodSwapRequest): Promi
     protocols: ["V2", "V3", "V4"],
     integratorFees: parseIntegratorFees()
   });
+  const quoteBody = jsonObject(quote.quote, "quote.quote");
+  const quoteOutput = jsonObject(quoteBody.output, "quote.quote.output");
+  const outputAmount = typeof quoteOutput.amount === "string" && /^\d+$/.test(quoteOutput.amount) ? quoteOutput.amount : undefined;
+  if (!outputAmount) throw new Error("Uniswap quote output.amount is missing or invalid");
+  if (request.minimumOutputAmount !== undefined && BigInt(outputAmount) <= request.minimumOutputAmount) {
+    throw new Error("Uniswap sell quote no longer exceeds the position break-even amount");
+  }
   const swap = await post("/swap", { quote, simulateTransaction: true, refreshGasPrice: true });
   const transaction = transactionFrom(swap.swap, "swap.swap");
   if (!transaction) throw new Error("Uniswap /swap response did not include swap transaction calldata");
   if (transaction.to.toLowerCase() !== config.ROBINHOOD_UNISWAP_UNIVERSAL_ROUTER.toLowerCase()) throw new Error("Uniswap swap target is not the configured Robinhood Universal Router");
-  const outputAmount = typeof (jsonObject(quote.quote, "quote.quote").output as JsonObject | undefined)?.amount === "string"
-    ? String((jsonObject(quote.quote, "quote.quote").output as JsonObject).amount) : undefined;
   if (request.dryRun) return { dryRun: true, requestId: typeof swap.requestId === "string" ? swap.requestId : undefined, outputAmount };
   const sent = await signer.sendTransaction({ to: transaction.to, data: transaction.data, value: transaction.value });
   await sent.wait();
@@ -168,6 +174,28 @@ export async function getRobinhoodTokenPriceInEth(token: string, decimals: numbe
   const output = jsonObject(quoteBody.output, "quote.output");
   if (typeof output.amount !== "string") throw new Error("Uniswap quote output.amount is missing");
   return Number(output.amount) / 1e18;
+}
+
+export async function getRobinhoodSellQuote(token: string, amountBaseUnits: bigint, walletAddress: string): Promise<string> {
+  assertRobinhoodChainId(config.ROBINHOOD_CHAIN_ID);
+  assertAddress(token, "token");
+  assertAddress(walletAddress, "walletAddress");
+  const quote = await post("/quote", {
+    type: "EXACT_INPUT",
+    amount: amountBaseUnits.toString(),
+    tokenInChainId: ROBINHOOD_CHAIN_ID,
+    tokenOutChainId: ROBINHOOD_CHAIN_ID,
+    tokenIn: token,
+    tokenOut: NATIVE_ETH,
+    swapper: walletAddress,
+    routingPreference: "BEST_PRICE",
+    protocols: ["V2", "V3", "V4"],
+    integratorFees: parseIntegratorFees()
+  });
+  const quoteBody = jsonObject(quote.quote ?? quote, "quote");
+  const output = jsonObject(quoteBody.output, "quote.output");
+  if (typeof output.amount !== "string" || !/^\d+$/.test(output.amount)) throw new Error("Uniswap quote output.amount is missing or invalid");
+  return output.amount;
 }
 
 export function assertRobinhoodAdapterChain(chainId: number): void { assertRobinhoodChainId(chainId); }

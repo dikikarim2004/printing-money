@@ -1,6 +1,7 @@
 export type DiscoveredToken = {
   address: string;
   chain?: string;
+  launchpad?: "pumpfun" | "stonkfun";
   symbol?: string;
   name?: string;
   bondingAt: Date;
@@ -34,6 +35,7 @@ export type TokenListItem = DiscoveredToken & {
 export type UnboundedDiscoveredToken = {
   address: string;
   chain?: string;
+  launchpad?: "pumpfun" | "stonkfun";
   symbol?: string;
   name?: string;
   progress: number;
@@ -57,16 +59,6 @@ export type UnboundedTokenListItem = UnboundedDiscoveredToken & {
   xMentionCount: number | null;
   jumlah_volume: number | null;
   // All-time-high USD market cap, fetched via a separate GMGN `token info` lookup (not part of discovery).
-  athMarketCap: number | null;
-  createdAt: Date;
-};
-
-export type EarlyDiscoveredToken = UnboundedDiscoveredToken;
-
-export type EarlyTokenListItem = EarlyDiscoveredToken & {
-  pumpUrl: string;
-  xMentionCount: number | null;
-  jumlah_volume: number | null;
   athMarketCap: number | null;
   createdAt: Date;
 };

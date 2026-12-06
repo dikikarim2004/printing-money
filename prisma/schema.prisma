@@ -8,28 +8,28 @@ datasource db {
 }
 
 model Token {
-  address       String
-  chain         String   @default("sol")
-  symbol        String?
-  name          String?
-  bondingAt    DateTime
-  isOnCurve     Boolean
-  pumpUrl       String
-  twitterUrl    String?
-  websiteUrl    String?
-  xMentionCount Int?
-  jumlah_volume Float?
-  rugRatio      Float?
-  marketCap     Float?
-  athMarketCap  Float?
+  address        String
+  chain          String   @default("sol")
+  symbol         String?
+  name           String?
+  bondingAt      DateTime
+  isOnCurve      Boolean
+  pumpUrl        String
+  twitterUrl     String?
+  websiteUrl     String?
+  xMentionCount  Int?
+  jumlah_volume  Float?
+  rugRatio       Float?
+  marketCap      Float?
+  athMarketCap   Float?
   tokenCreatedAt DateTime
-  rawData       Json
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  rawData        Json
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
+  @@id([address, chain])
   @@index([bondingAt])
   @@index([xMentionCount])
-  @@id([address, chain])
 }
 
 model Chat {
@@ -42,8 +42,8 @@ model TelegramUser {
   username            String?
   walletAddress       String   @unique
   encryptedPrivateKey String
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   @@map("telegram_users")
 }
@@ -58,38 +58,51 @@ model Wallet {
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
-  @@index([telegramId, chain])
   @@unique([telegramId, walletAddress])
+  @@index([telegramId, chain])
   @@map("user_wallets")
 }
 
 model UserFeedConfig {
-  telegramId                  BigInt   @id
-  chain                       String   @default("SOLANA")
-  activeSolanaWalletId        String?
-  activeRobinhoodWalletId     String?
-  completedTypes              String   @default("completed")
-  completedLimit              Int      @default(80)
-  completedMaxBundlerRate     Float    @default(0.2)
-  completedMaxBondingAgeHours Float    @default(24)
-  completedMaxTokenAgeHours   Float    @default(1)
-  completedMinXMentions       Int      @default(1)
-  unboundedTypes              String   @default("new_creation,near_completion")
-  unboundedLimit              Int      @default(80)
-  unboundedMaxBundlerRate     Float    @default(0.2)
-  unboundedMaxRugRatio         Float    @default(0.3)
-  unboundedMinVolume24h        Float    @default(50000)
-  unboundedMaxTokenAgeHours    Float    @default(1)
-  unboundedMinXMentions        Int      @default(1)
-  earlyTypes                  String   @default("new_creation")
-  earlyLimit                  Int      @default(80)
-  earlyMinMarketCap            Float    @default(2000)
-  earlyMaxMarketCap            Float    @default(3000)
-  earlyMinVolume24h            Float    @default(20000)
-  earlyMaxTokenAgeMinutes      Float    @default(15)
-  earlyMinXMentions            Int      @default(20)
-  createdAt                   DateTime @default(now())
-  updatedAt                   DateTime @updatedAt
+  telegramId                              BigInt   @id
+  chain                                   String   @default("STONK")
+  gmgnApiKeyEncrypted                     String?
+  activeSolanaWalletId                    String?
+  activeRobinhoodWalletId                 String?
+  completedTypes                          String   @default("completed")
+  completedLimit                          Int      @default(80)
+  completedMaxBundlerRate                 Float    @default(0.2)
+  completedMaxBondingAgeHours             Float    @default(24)
+  completedMinTokenAgeHours               Float    @default(0)
+  completedMaxTokenAgeHours               Float    @default(1)
+  completedMinXMentions                   Int      @default(1)
+  completedMaxXMentions                   Int      @default(2147483647)
+  completedMinMarketCap                   Float    @default(0)
+  completedMaxMarketCap                   Float    @default(0)
+  completedMinVolume24h                    Float    @default(0)
+  completedMinHolderCount                 Int      @default(0)
+  unboundedTypes                          String   @default("new_creation,near_completion")
+  unboundedLimit                          Int      @default(80)
+  unboundedMaxBundlerRate                 Float    @default(0.2)
+  unboundedMaxRugRatio                    Float    @default(0.3)
+  unboundedMinVolume24h                   Float    @default(50000)
+  unboundedMinTokenAgeHours               Float    @default(0)
+  unboundedMaxTokenAgeHours               Float    @default(1)
+  unboundedMinXMentions                   Int      @default(1)
+  unboundedMaxXMentions                   Int      @default(2147483647)
+  unboundedMinMarketCap                   Float    @default(0)
+  unboundedMaxMarketCap                   Float    @default(0)
+  unboundedMinBondingCurveProgressPercent Float    @default(0)
+  unboundedMinHolderCount                 Int      @default(0)
+  earlyTypes                              String   @default("new_creation")
+  earlyLimit                              Int      @default(80)
+  earlyMinMarketCap                       Float    @default(2000)
+  earlyMaxMarketCap                       Float    @default(3000)
+  earlyMinVolume24h                       Float    @default(20000)
+  earlyMaxTokenAgeMinutes                 Float    @default(15)
+  earlyMinXMentions                       Int      @default(20)
+  createdAt                               DateTime @default(now())
+  updatedAt                               DateTime @updatedAt
 
   @@map("user_feed_configs")
 }
@@ -113,26 +126,28 @@ model EarlyToken {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  @@index([createdAt])
   @@id([address, chain])
+  @@index([createdAt])
   @@map("early_token")
 }
 
 model KonfigTrader {
-  telegramId                 BigInt  @id
-  solAmountTradePerPosition  Float   @default(0.001)
-  ethAmountTradePerPosition  Float   @default(0.001)
-  autoTradeFeed              String  @default("EARLY")
-  maxTradePositions          Int     @default(1)
-  takeProfit1SellPercent     Float   @default(100)
-  takeProfit1TargetPercent   Float   @default(200)
-  takeProfit2TargetPercent   Float   @default(1000)
-  heliusRpcUrl               String  @default("https://mainnet.helius-rpc.com")
-  heliusApiKey               String?
-  statusAutoTradeBot         Boolean @default(false)
-  statusDryRun               Boolean @default(true)
-  createdAt                  DateTime @default(now())
-  updatedAt                  DateTime @updatedAt
+  telegramId                  BigInt   @id
+  solAmountTradePerPosition   Float    @default(0.001)
+  ethAmountTradePerPosition   Float    @default(0.001)
+  autoTradeFeed               String   @default("UNBOUNDED")
+  maxTradePositions           Int      @default(1)
+  takeProfit1SellPercent      Float    @default(100)
+  takeProfit1TargetPercent    Float    @default(200)
+  takeProfit2TargetPercent    Float    @default(1000)
+  autoSellMcapIncreasePercent Float    @default(0)
+  autoSellMcapDecreasePercent Float    @default(0)
+  heliusRpcUrl                String   @default("https://mainnet.helius-rpc.com")
+  heliusApiKey                String?
+  statusAutoTradeBot          Boolean  @default(false)
+  statusDryRun                Boolean  @default(true)
+  createdAt                   DateTime @default(now())
+  updatedAt                   DateTime @updatedAt
 
   @@map("konfig_traders")
 }
@@ -143,29 +158,29 @@ enum TradePositionStatus {
 }
 
 model TradePosition {
-  id                    String              @id @default(cuid())
-  chain                 String              @default("sol")
-  txHash                String?
-  telegramId            BigInt
-  amountSol             Float
-  amountNative          Float?
-  nativeSymbol          String?
-  tokenPrice            Float
-  tokenSymbol           String?
-  tokenAddress          String
-  tokenAmount           Float
-  tokenDecimals         Int                 @default(6)
-  currentPriceSol       Float?
-  takeProfit1Sol        Float?
-  takeProfit2Sol        Float?
-  takeProfit1Executed   Boolean             @default(false)
-  takeProfit2Executed   Boolean             @default(false)
-  takeProfit1TxHash     String?
-  takeProfit2TxHash     String?
-  lastPriceAt            DateTime?
-  status                TradePositionStatus @default(OPEN)
-  createdAt             DateTime            @default(now())
-  updatedAt             DateTime            @updatedAt
+  id                  String              @id @default(cuid())
+  chain               String              @default("sol")
+  txHash              String?
+  telegramId          BigInt
+  amountSol           Float
+  amountNative        Float?
+  nativeSymbol        String?
+  tokenPrice          Float
+  tokenSymbol         String?
+  tokenAddress        String
+  tokenAmount         Float
+  tokenDecimals       Int                 @default(6)
+  currentPriceSol     Float?
+  takeProfit1Sol      Float?
+  takeProfit2Sol      Float?
+  takeProfit1Executed Boolean             @default(false)
+  takeProfit2Executed Boolean             @default(false)
+  takeProfit1TxHash   String?
+  takeProfit2TxHash   String?
+  lastPriceAt         DateTime?
+  status              TradePositionStatus @default(OPEN)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
 
   @@index([telegramId, status])
   @@index([tokenAddress, status])
@@ -173,25 +188,25 @@ model TradePosition {
 }
 
 model TokenUnboundedFilter {
-  address       String
-  chain         String   @default("sol")
-  symbol        String?
-  name          String?
-  progress      Float
-  rugRatio      Float?
-  marketCap     Float?
-  athMarketCap  Float?
-  pumpUrl       String
-  twitterUrl    String?
-  websiteUrl    String?
-  xMentionCount Int?
-  jumlah_volume Float?
+  address        String
+  chain          String   @default("sol")
+  symbol         String?
+  name           String?
+  progress       Float
+  rugRatio       Float?
+  marketCap      Float?
+  athMarketCap   Float?
+  pumpUrl        String
+  twitterUrl     String?
+  websiteUrl     String?
+  xMentionCount  Int?
+  jumlah_volume  Float?
   tokenCreatedAt DateTime
-  rawData       Json
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  rawData        Json
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
-  @@index([createdAt])
   @@id([address, chain])
+  @@index([createdAt])
   @@map("token_unbounded_filter")
 }

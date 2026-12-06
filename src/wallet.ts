@@ -112,6 +112,10 @@ export function decryptPrivateKey(encryptedPrivateKey: string): Uint8Array {
   return new Uint8Array(Buffer.concat([decipher.update(Buffer.from(ciphertextEncoded, "base64url")), decipher.final()]));
 }
 
+export function decryptSecret(encryptedSecret: string): string {
+  return Buffer.from(decryptPrivateKey(encryptedSecret)).toString("utf8");
+}
+
 export function exportPrivateKey(encryptedPrivateKey: string, chain: "SOLANA" | "ROBINHOOD"): string {
   const decrypted = decryptPrivateKey(encryptedPrivateKey);
   if (chain === "SOLANA") return encodeBase58(decrypted);
