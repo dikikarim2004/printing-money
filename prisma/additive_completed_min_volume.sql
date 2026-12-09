@@ -1,0 +1,2 @@
+ALTER TABLE "user_feed_configs"
+  ADD COLUMN IF NOT EXISTS "completedMinVolume24h" DOUBLE PRECISION NOT NULL DEFAULT 0;

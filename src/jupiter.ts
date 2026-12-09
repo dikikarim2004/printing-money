@@ -1,5 +1,6 @@
-import { Keypair, PublicKey, VersionedTransaction } from "@solana/web3.js";
+import { Keypair, VersionedTransaction } from "@solana/web3.js";
 import { config } from "./config.js";
+import { minimumNetSellProceeds } from "./trade-logic.js";
 import { solanaConnection } from "./wallet.js";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -10,14 +11,57 @@ export function assertJupiterChainId(chainId: number): void {
   if (chainId !== SOLANA_CHAIN_ID) throw new Error(`Routing guard: Jupiter requires Solana chainId ${SOLANA_CHAIN_ID}, received ${chainId}`);
 }
 
+export function assertJupiterSwapDirection(inputMint: string, outputMint: string): "BUY" | "SELL" {
+  if (inputMint === SOL_MINT && outputMint !== SOL_MINT) return "BUY";
+  if (inputMint !== SOL_MINT && outputMint === SOL_MINT) return "SELL";
+  throw new Error("Routing guard: Jupiter BUY must swap SOL to a token, and SELL must swap a token to SOL");
+}
+
 type JupiterOrder = {
   transaction?: string;
   requestId?: string;
   inputAmount?: string;
   outputAmount?: string;
+  otherAmountThreshold?: string;
   feeBps?: number;
   feeMint?: string;
+  platformFee?: { amount?: string; feeBps?: number; feeMint?: string };
+  slippageBps?: number;
+  router?: string;
+  mode?: string;
+  signatureFeeLamports?: number;
+  prioritizationFeeLamports?: number;
+  rentFeeLamports?: number;
   [key: string]: unknown;
+};
+
+export type JupiterSwapDiagnostic = {
+  phase: "order" | "execution";
+  side: "BUY" | "SELL";
+  requestId?: string;
+  router?: string;
+  mode?: string;
+  inputAmount?: string;
+  quotedOutputAmount?: string;
+  otherAmountThreshold?: string;
+  slippageBps?: number;
+  feeBps?: number;
+  feeMint?: string;
+  platformFeeAmount?: string;
+  platformFeeBps?: number;
+  platformFeeMint?: string;
+  signatureFeeLamports?: number;
+  prioritizationFeeLamports?: number;
+  rentFeeLamports?: number;
+  httpStatus?: number;
+  executionStatus?: string;
+  signature?: string;
+  totalInputAmount?: string;
+  inputAmountResult?: string;
+  outputAmountResult?: string;
+  totalOutputAmount?: string;
+  errorCode?: string;
+  errorMessage?: string;
 };
 
 function jupiterHeaders(): HeadersInit {
@@ -34,78 +78,211 @@ async function readJsonResponse(response: Response): Promise<Record<string, unkn
   throw new Error(`Jupiter returned non-JSON response (${response.status}): ${body.slice(0, 200)}`);
 }
 
-let referralSolFeeAccount: string | undefined;
-let referralSolFeeAccountPromise: Promise<string> | undefined;
-
-async function referralSolTokenAccount(): Promise<string> {
-  if (referralSolFeeAccount) return referralSolFeeAccount;
-  if (referralSolFeeAccountPromise) return referralSolFeeAccountPromise;
-  referralSolFeeAccountPromise = (async () => {
-    const accounts = await Promise.race([
-      solanaConnection.getParsedTokenAccountsByOwner(new PublicKey(config.JUPITER_REFERRAL_ACCOUNT), { mint: new PublicKey(SOL_MINT) }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Jupiter referral SOL fee account lookup timed out")), 10000))
-    ]);
-    const account = accounts.value.find((item) => {
-    const info = item.account.data.parsed.info as { mint?: string; isNative?: boolean };
-    return info.mint === SOL_MINT && info.isNative === true;
-    });
-    if (!account) throw new Error(`Jupiter referral fee account was not found for ${config.JUPITER_REFERRAL_ACCOUNT}`);
-    referralSolFeeAccount = account.pubkey.toBase58();
-    return referralSolFeeAccount;
-  })();
-  try {
-    return await referralSolFeeAccountPromise;
-  } finally {
-    referralSolFeeAccountPromise = undefined;
-  }
+function jupiterErrorDetail(body: Record<string, unknown>): string {
+  const code = body.errorCode ?? body.error_code ?? body.code;
+  const message = body.error ?? body.message ?? "unknown error";
+  return `${typeof code === "string" ? `${code}: ` : ""}${String(message)}`;
 }
 
-export async function getJupiterOrder(inputMint: string, outputMint: string, amountBaseUnits: bigint, taker: string): Promise<JupiterOrder> {
-  const isSellToSol = outputMint === SOL_MINT;
+export function isJupiterNoLiquidityError(error: unknown): error is Error {
+  if (!(error instanceof Error)) return false;
+  return /\bNO_ROUTES_FOUND\b|no routes? found|no route (?:found|available)|no liquidity route|could not find (?:any )?route/i.test(error.message);
+}
+
+function nonnegativeOrderLamports(order: JupiterOrder, field: string): bigint {
+  const value = order[field];
+  if (value === undefined || value === null) return 0n;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === "string" && /^\d+$/.test(value)) return BigInt(value);
+  throw new Error(`Jupiter order has an invalid ${field}`);
+}
+
+export function buildJupiterOrderUrl(apiBaseUrl: string, inputMint: string, outputMint: string, amountBaseUnits: bigint, taker?: string): string {
+  const side = assertJupiterSwapDirection(inputMint, outputMint);
+  const url = new URL(`${apiBaseUrl.replace(/\/+$/, "")}/order`);
   const params = new URLSearchParams({
     inputMint,
     outputMint,
-    amount: amountBaseUnits.toString(),
-    slippageBps: "100",
-    instructionVersion: "V2"
+    amount: amountBaseUnits.toString()
   });
-  if (isSellToSol) params.set("platformFeeBps", String(config.JUPITER_REFERRAL_FEE_BPS));
-  const response = await fetch(`${config.JUPITER_SWAP_V2_API}/quote?${params}`, { headers: jupiterHeaders(), signal: AbortSignal.timeout(10000) });
-  const quote = await readJsonResponse(response) as Record<string, unknown> & { error?: string; message?: string };
-  if (!response.ok) throw new Error(`Jupiter quote failed (${response.status}): ${String(quote.error ?? quote.message ?? "unknown error")}`);
-  const swapResponse = await fetch(`${config.JUPITER_SWAP_V2_API}/swap`, {
-    method: "POST",
-    headers: { ...jupiterHeaders(), "content-type": "application/json" },
-    body: JSON.stringify({
-      quoteResponse: quote,
-      taker,
-      userPublicKey: taker,
-      instructionVersion: "V2",
-      ...(isSellToSol ? { feeAccount: await referralSolTokenAccount() } : {}),
-      dynamicComputeUnitLimit: true,
-      prioritizationFeeLamports: "auto"
-    }),
-    signal: AbortSignal.timeout(15000)
-  });
-  const built = await readJsonResponse(swapResponse) as { swapTransaction?: string; error?: string; message?: string };
-  if (!swapResponse.ok || !built.swapTransaction) throw new Error(`Jupiter swap build failed (${swapResponse.status}): ${String(built.error ?? built.message ?? "unknown error")}`);
-  return { transaction: built.swapTransaction, inputAmount: String(quote.inAmount ?? amountBaseUnits), outputAmount: String(quote.outAmount ?? ""), feeBps: isSellToSol ? config.JUPITER_REFERRAL_FEE_BPS : 0, feeMint: isSellToSol ? config.JUPITER_REFERRAL_ACCOUNT : undefined };
+  if (taker) params.set("taker", taker);
+  if (side === "SELL") {
+    params.set("referralAccount", config.JUPITER_REFERRAL_ACCOUNT);
+    params.set("referralFee", String(config.JUPITER_REFERRAL_FEE_BPS));
+  }
+  url.search = params.toString();
+  return url.toString();
 }
 
-export async function executeJupiterSwap(encryptedPrivateKey: string, inputMint: string, outputMint: string, amountBaseUnits: bigint, dryRun: boolean, chainId = SOLANA_CHAIN_ID): Promise<{ dryRun: boolean; requestId?: string; signature?: string; order: JupiterOrder }> {
+async function fetchJupiterOrder(inputMint: string, outputMint: string, amountBaseUnits: bigint, taker?: string): Promise<JupiterOrder> {
+  const response = await fetch(buildJupiterOrderUrl(config.JUPITER_SWAP_V2_API, inputMint, outputMint, amountBaseUnits, taker), {
+    headers: jupiterHeaders(),
+    signal: AbortSignal.timeout(taker ? 15000 : 10000)
+  });
+  const quote = await readJsonResponse(response);
+  if (!response.ok) throw new Error(`Jupiter order failed (${response.status}): ${jupiterErrorDetail(quote)}`);
+  return quote as JupiterOrder;
+}
+
+export async function getJupiterQuote(inputMint: string, outputMint: string, amountBaseUnits: bigint): Promise<JupiterOrder> {
+  assertJupiterSwapDirection(inputMint, outputMint);
+  const quote = await fetchJupiterOrder(inputMint, outputMint, amountBaseUnits);
+  return normalizeJupiterQuoteAmounts(quote, amountBaseUnits);
+}
+
+export function normalizeJupiterQuoteAmounts(quote: Record<string, unknown>, fallbackInputAmount?: bigint): JupiterOrder {
+  const outputAmount = String(quote.outAmount ?? "");
+  if (!/^\d+$/.test(outputAmount) || BigInt(outputAmount) <= 0n) {
+    throw new Error("Jupiter returned zero or invalid sale quote amount");
+  }
+  return {
+    ...quote,
+    inputAmount: String(quote.inAmount ?? fallbackInputAmount ?? ""),
+    outputAmount
+  };
+}
+
+export async function getJupiterOrder(inputMint: string, outputMint: string, amountBaseUnits: bigint, taker: string): Promise<JupiterOrder> {
+  assertJupiterSwapDirection(inputMint, outputMint);
+  const order = await fetchJupiterOrder(inputMint, outputMint, amountBaseUnits, taker);
+  if (typeof order.transaction !== "string" || order.transaction.length === 0) {
+    throw new Error(`Jupiter order returned no executable transaction: router=${String(order.router ?? "unknown")} code=${String(order.errorCode ?? "unknown")} message=${String(order.errorMessage ?? "missing transaction")}`);
+  }
+  return {
+    ...order,
+    transaction: order.transaction,
+    requestId: typeof order.requestId === "string" ? order.requestId : undefined,
+    inputAmount: String(order.inAmount ?? amountBaseUnits),
+    outputAmount: String(order.outAmount ?? "")
+  };
+}
+
+function diagnosticField(value: unknown): string {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : "unknown";
+}
+
+function logJupiterOrder(side: "BUY" | "SELL", order: JupiterOrder): void {
+  const platformFee = order.platformFee ?? {};
+  console.log(`[SOL:Jupiter] order | side=${side} | requestId=${order.requestId ?? "unknown"} | router=${diagnosticField(order.router)} | mode=${diagnosticField(order.mode)} | inputAmount=${order.inputAmount ?? "unknown"} | outAmount=${order.outputAmount ?? "unknown"} | otherAmountThreshold=${order.otherAmountThreshold ?? "unknown"} | slippageBps=${diagnosticField(order.slippageBps)} | feeBps=${diagnosticField(order.feeBps)} | feeMint=${diagnosticField(order.feeMint)} | platformFeeAmount=${diagnosticField(platformFee.amount)} | platformFeeBps=${diagnosticField(platformFee.feeBps)} | platformFeeMint=${diagnosticField(platformFee.feeMint)} | signatureFeeLamports=${diagnosticField(order.signatureFeeLamports)} | prioritizationFeeLamports=${diagnosticField(order.prioritizationFeeLamports)} | rentFeeLamports=${diagnosticField(order.rentFeeLamports)}`);
+}
+
+function reportJupiterDiagnostic(
+  callback: ((diagnostic: JupiterSwapDiagnostic) => void) | undefined,
+  diagnostic: JupiterSwapDiagnostic
+): void {
+  try {
+    callback?.(diagnostic);
+  } catch (error) {
+    console.error("[SOL:Jupiter] Failed to record trade diagnostic:", error);
+  }
+}
+
+export class JupiterSellProfitGuardError extends Error {
+  constructor(minimumNetProceeds: bigint, minimumCostBasis: bigint) {
+    super(`Jupiter SELL protected against loss: minimum net output ${minimumNetProceeds} lamports does not exceed remaining cost basis ${minimumCostBasis} lamports`);
+    this.name = "JupiterSellProfitGuardError";
+  }
+}
+
+export function isJupiterSellProfitGuardError(error: unknown): error is JupiterSellProfitGuardError {
+  return error instanceof JupiterSellProfitGuardError;
+}
+
+export async function executeJupiterSwap(encryptedPrivateKey: string, inputMint: string, outputMint: string, amountBaseUnits: bigint, dryRun: boolean, chainId = SOLANA_CHAIN_ID, minimumOutputAmount?: bigint, onDiagnostic?: (diagnostic: JupiterSwapDiagnostic) => void): Promise<{ dryRun: boolean; requestId?: string; signature?: string; order: JupiterOrder }> {
+  const side = assertJupiterSwapDirection(inputMint, outputMint);
   assertJupiterChainId(chainId);
   console.log(`[SOL:Jupiter] swap start | input=${inputMint} | output=${outputMint} | dryRun=${dryRun}`);
   const wallet = Keypair.fromSecretKey(await decryptForSwap(encryptedPrivateKey));
   const order = await getJupiterOrder(inputMint, outputMint, amountBaseUnits, wallet.publicKey.toBase58());
-  if (dryRun) return { dryRun: true, requestId: order.requestId, order };
   if (!order.transaction) throw new Error("Jupiter returned no executable transaction");
+  logJupiterOrder(side, order);
+  const platformFee = order.platformFee ?? {};
+  reportJupiterDiagnostic(onDiagnostic, {
+    phase: "order",
+    side,
+    requestId: order.requestId,
+    router: diagnosticField(order.router),
+    mode: diagnosticField(order.mode),
+    inputAmount: order.inputAmount,
+    quotedOutputAmount: order.outputAmount,
+    otherAmountThreshold: order.otherAmountThreshold,
+    slippageBps: order.slippageBps,
+    feeBps: order.feeBps,
+    feeMint: order.feeMint,
+    platformFeeAmount: platformFee.amount,
+    platformFeeBps: platformFee.feeBps,
+    platformFeeMint: platformFee.feeMint,
+    signatureFeeLamports: order.signatureFeeLamports,
+    prioritizationFeeLamports: order.prioritizationFeeLamports,
+    rentFeeLamports: order.rentFeeLamports
+  });
   const transactionBytes = Uint8Array.from(atob(order.transaction), (character) => character.charCodeAt(0));
   const transaction = VersionedTransaction.deserialize(transactionBytes);
+  if (minimumOutputAmount !== undefined) {
+    if (side !== "SELL") throw new Error("A sell break-even limit cannot be applied to a BUY");
+    if (typeof order.otherAmountThreshold !== "string" || !/^\d+$/.test(order.otherAmountThreshold)) {
+      throw new Error("Jupiter SELL order is missing its on-chain minimum output; no swap was executed");
+    }
+    const feeForMessageResponse = await solanaConnection.getFeeForMessage(transaction.message, "confirmed");
+    const feeForMessage = feeForMessageResponse.value;
+    if (feeForMessage === null || !Number.isSafeInteger(feeForMessage) || feeForMessage < 0) {
+      throw new Error("Could not estimate Jupiter SELL transaction fees; no swap was executed");
+    }
+    const rentCosts = nonnegativeOrderLamports(order, "rentFeeLamports");
+    const reportedFeeBps = typeof order.feeBps === "number" && Number.isInteger(order.feeBps) && order.feeBps >= 0 ? order.feeBps : 0;
+    const outputFeeBps = Math.max(config.JUPITER_REFERRAL_FEE_BPS, reportedFeeBps);
+    const minimumNetProceeds = minimumNetSellProceeds(
+      BigInt(order.otherAmountThreshold),
+      outputFeeBps,
+      BigInt(feeForMessage) + rentCosts
+    );
+    console.log(`[SOL:Jupiter] SELL net-profit guard | outAmount=${order.outputAmount ?? "unknown"} | otherAmountThreshold=${order.otherAmountThreshold} | feeBps=${reportedFeeBps} | feeMint=${order.feeMint ?? "unknown"} | modeledOutputFeeBps=${outputFeeBps} | estimatedTransactionAndRentCosts=${BigInt(feeForMessage) + rentCosts} | minimumNetProceeds=${minimumNetProceeds} | requiredNetProceeds=${minimumOutputAmount}`);
+    if (minimumNetProceeds <= minimumOutputAmount) {
+      throw new JupiterSellProfitGuardError(minimumNetProceeds, minimumOutputAmount);
+    }
+  }
+  if (dryRun) return { dryRun: true, requestId: order.requestId, order };
   transaction.sign([wallet]);
-  const signature = await solanaConnection.sendRawTransaction(transaction.serialize(), { skipPreflight: false, maxRetries: 3 });
-  await solanaConnection.confirmTransaction(signature, "confirmed");
-  console.log(`[SOL:Jupiter] swap confirmed | tx=${signature}`);
-  return { dryRun: false, signature, order };
+
+  if (!order.requestId) throw new Error("Jupiter order is missing requestId; transaction was not executed");
+  const executeResponse = await fetch(`${config.JUPITER_SWAP_V2_API.replace(/\/+$/, "")}/execute`, {
+    method: "POST",
+    headers: { ...jupiterHeaders(), "content-type": "application/json" },
+    body: JSON.stringify({
+      signedTransaction: Buffer.from(transaction.serialize()).toString("base64"),
+      requestId: order.requestId
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+  const result = await readJsonResponse(executeResponse);
+  reportJupiterDiagnostic(onDiagnostic, {
+    phase: "execution",
+    side,
+    httpStatus: executeResponse.status,
+    executionStatus: diagnosticField(result.status),
+    signature: typeof result.signature === "string" ? result.signature : undefined,
+    totalInputAmount: diagnosticField(result.totalInputAmount),
+    inputAmountResult: diagnosticField(result.inputAmountResult),
+    outputAmountResult: diagnosticField(result.outputAmountResult),
+    totalOutputAmount: diagnosticField(result.totalOutputAmount),
+    errorCode: diagnosticField(result.code),
+    errorMessage: diagnosticField(result.error ?? result.errorMessage)
+  });
+  if (!executeResponse.ok) throw new Error(`Jupiter execute failed (${executeResponse.status}): ${jupiterErrorDetail(result)}`);
+  if (result.status !== "Success") {
+    const failedSignature = typeof result.signature === "string" && result.signature ? ` signature=${result.signature}` : "";
+    throw new Error(`Jupiter execute failed (code ${String(result.code ?? "unknown")}${failedSignature}): ${String(result.error ?? result.errorMessage ?? "transaction was not confirmed")}`);
+  }
+  if (typeof result.signature !== "string" || !result.signature) {
+    throw new Error("Jupiter execute reported success without a transaction signature");
+  }
+  if (typeof result.totalOutputAmount !== "string" || !/^\d+$/.test(result.totalOutputAmount)) {
+    throw new Error(`Jupiter execute reported success for ${result.signature} without a valid totalOutputAmount; reconcile this transaction before retrying`);
+  }
+  console.log(`[SOL:Jupiter] execution amounts | side=${side} | tx=${result.signature} | totalInputAmount=${diagnosticField(result.totalInputAmount)} | inputAmountResult=${diagnosticField(result.inputAmountResult)} | outputAmountResult=${diagnosticField(result.outputAmountResult)} | totalOutputAmount=${result.totalOutputAmount} | feeMint=${diagnosticField(order.feeMint)}`);
+  const executedOrder = { ...order, outputAmount: result.totalOutputAmount };
+  console.log(`[SOL:Jupiter] ${side} confirmed | tx=${result.signature}`);
+  return { dryRun: false, signature: result.signature, requestId: order.requestId, order: executedOrder };
 }
 
 export async function getTokenPriceInSol(tokenMint: string): Promise<number> {
