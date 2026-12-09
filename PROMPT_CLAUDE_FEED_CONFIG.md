@@ -15,8 +15,9 @@ Saya mengelola bot Telegram trading token di Solana. Tolong bantu menganalisis d
 
 ### Arti istilah feed
 
-- **Completed**: token yang telah mencapai 100% bonding-curve completion pada launchpad yang dipantau (untuk Pump.fun, tahap bonding curve selesai/bermigrasi). Ini berbeda dari token yang baru mendekati completion. Harga setelah completion tetap dapat turun tajam.
-- **Unbounded**: nama tahap/feed di aplikasi untuk token yang bonding curve-nya **belum** mencapai completion. Kandidat dapat baru dibuat (`new_creation`) atau mendekati completion (`near_completion`). Istilah ini bukan jaminan bahwa token belum pernah turun harga, bukan status keamanan, dan bukan jaminan akan segera lulus bonding curve.
+- **Completed**: token Solana yang telah mencapai 100% bonding-curve completion dan ditemukan oleh GMGN. Discovery GMGN tidak membatasi hasil ke satu launchpad; cakupan bergantung pada data yang tersedia dari GMGN. Ini berbeda dari token yang baru mendekati completion. Harga setelah completion tetap dapat turun tajam.
+- **Unbounded**: nama tahap/feed di aplikasi untuk token Solana yang bonding curve-nya **belum** mencapai completion. Kandidat GMGN dapat baru dibuat (`new_creation`) atau mendekati completion (`near_completion`). StonkFun juga dipindai melalui endpoint publik terpisah; status `new` dan `aboutToGraduate` dari sumber tersebut masuk sebagai kandidat Unbounded. Istilah ini bukan jaminan bahwa token belum pernah turun harga, bukan status keamanan, dan bukan jaminan akan segera lulus bonding curve.
+- **Feed chain dan launchpad**: Feed Config memilih chain `SOLANA`, bukan launchpad. Untuk discovery GMGN, aplikasi tidak mengirim pembatas `--launchpad-platform`, sehingga GMGN dapat mengembalikan launchpad Solana yang tersedia pada hasilnya. StonkFun adalah sumber tambahan melalui endpoint terpisah. Filter Completed dan Unbounded per-user tetap berlaku untuk kandidat pada feed masing-masing; jangan menyamakan chain dengan launchpad atau mengklaim sebuah launchpad terdeteksi bila data sumber tidak menyebutkannya.
 - **Market cap (mcap)**: nilai market cap USD yang dilaporkan GMGN saat token ditemukan/disaring; ini snapshot, bukan harga eksekusi atau jaminan nilai yang bisa direalisasikan.
 - **X mentions**: jumlah mention X/Twitter yang dipakai aplikasi. Jumlah mention yang tinggi dapat menunjukkan perhatian, tetapi juga bisa berupa promosi atau spam.
 - **Bundler rate**: proporsi supply/aktivitas yang ditandai GMGN sebagai bundler. Batas maksimum yang lebih rendah lebih ketat; angka konfigurasi berupa rasio 0–1 (contoh 0.20 = 20%).
@@ -46,6 +47,16 @@ Angka di kolom “default skema aplikasi” adalah default yang tercantum di kod
 | `completedMaxMarketCap` | Maksimum mcap USD; `0` menonaktifkan maksimum | `0` |
 | `completedMinVolume24h` | Minimum volume trading 24 jam dalam USD; `0` menonaktifkan minimum | `0` |
 | `completedMinHolderCount` | Minimum holder count dari GMGN; nilai positif menolak kandidat bila data holder tidak tersedia | `0` |
+
+#### Anti-Rug (berlaku untuk Completed dan Unbounded)
+
+| Nama variabel | Arti / unit | Default skema aplikasi |
+|---|---|---:|
+| `antiRugEnabled` | Master toggle; saat `false`, semua pemeriksaan Anti-Rug tidak aktif | `false` |
+| `antiRugMaxTop10HolderPercent` | Konsentrasi maksimum Top 10 wallet pemegang non-LP, persen inklusif | `20` |
+| `antiRugMinLiquidityLockPercent` | LP lock minimum dari `markets[].lp.lpLockedPct`; nilai LP burned tidak dianggap terbukti | `100` |
+
+Pemeriksaan hanya dijalankan saat auto-buy akan dieksekusi. Saat aktif, authority mint dan freeze harus nonaktif, konsentrasi Top 10 dan lock LP harus memenuhi batas user, `graphInsidersDetected` harus nol, serta `score_normalised` harus <21 (Good menurut dokumentasi). Pemeriksaan memakai endpoint report publik RugCheck tanpa API key; semua request dijarakkan minimal satu detik secara global dalam proses. Kandidat berisiko atau report tidak tersedia/tidak lengkap tetap muncul pada feed, tetapi auto-buy diblokir. Pesan Telegram mencantumkan sumber RugCheck, waktu pemeriksaan, nilai yang diukur, dan hingga tiga flag risiko yang dilaporkan provider; bot tidak membuat diagnosis tekstual sendiri. API key RugCheck lama yang tersimpan diabaikan dan dapat dihapus dari menu Anti-Rug. Pembelian manual tidak memakai pemeriksaan ini. Dokumentasi: https://fluxrpc.com/docs/rugcheck/getTokenReport dan https://fluxrpc.com/docs/rugcheck/getting-started. Report gratis dapat disajikan dari cache; status lolos bukan jaminan keamanan.
 
 #### Unbounded
 

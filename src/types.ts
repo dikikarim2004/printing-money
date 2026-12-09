@@ -1,7 +1,7 @@
 export type DiscoveredToken = {
   address: string;
   chain?: string;
-  launchpad?: "pumpfun" | "stonkfun";
+  launchpad?: string;
   symbol?: string;
   name?: string;
   bondingAt: Date;
@@ -35,7 +35,7 @@ export type TokenListItem = DiscoveredToken & {
 export type UnboundedDiscoveredToken = {
   address: string;
   chain?: string;
-  launchpad?: "pumpfun" | "stonkfun";
+  launchpad?: string;
   symbol?: string;
   name?: string;
   progress: number;

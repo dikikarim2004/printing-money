@@ -7,8 +7,10 @@ import { notifyAutoTradeResult } from "./telegram.js";
 import { getSolBalance, solanaConnection } from "./wallet.js";
 import { executeRobinhoodSwap, getRobinhoodSellQuote } from "./evm-adapter/robinhood.js";
 import { checkTokenSecurity } from "./gmgn.js";
-import { addProfitMargin, balanceIncreasedSinceFailure, calculatePositionPnl, exceedsEntryPriceIncrease, fallsBelowEntryPriceDecrease, fullPositionSellAmount, newTokenAccountRentLamports, quoteExceedsBreakEven, remainingCostBasisAfterRealized, resolvePositionCostBasis } from "./trade-logic.js";
-import { passesFeedFilters } from "./feed-filters.js";
+import { addProfitMargin, canRetryAfterInsufficientBalanceFailure, calculatePositionPnl, exceedsEntryPriceIncrease, fallsBelowEntryPriceDecrease, fullPositionSellAmount, newTokenAccountRentLamports, quoteExceedsBreakEven, remainingCostBasisAfterRealized, resolvePositionCostBasis } from "./trade-logic.js";
+import { passesFeedFilters, type FeedFilterSettings } from "./feed-filters.js";
+import { checkAntiRug, formatAntiRugAssessment } from "./anti-rug.js";
+import { forEachConcurrent } from "./concurrency.js";
 
 const SOL_DECIMALS = 9;
 const POSITION_POLL_MS = 2000;
@@ -16,10 +18,11 @@ const POSITION_POLL_RETRY_MS = 5000;
 const MAX_POSITION_POLL_RETRY_MS = 60 * 1000;
 const POSITION_MONITOR_RETRY_MS = 5 * 60 * 1000;
 const MAX_POSITION_MONITOR_RETRY_MS = 6 * 60 * 60 * 1000;
+const AUTO_TRADE_CONCURRENCY = 4;
 const tokenLocks = new Set<string>();
 const positionLocks = new Set<string>();
 const notifiedTradeFailures = new Set<string>();
-const insufficientSolBalanceByWallet = new Map<string, number>();
+const insufficientSolBalanceByWallet = new Map<string, { balance: number; positionSize: number }>();
 const blockedAutomaticSells = new Set<string>();
 const automaticSellRetryAt = new Map<string, number>();
 const retryThresholdSellEveryPoll = new Set<string>();
@@ -34,6 +37,8 @@ type AutoTradeToken = (DiscoveredToken | UnboundedDiscoveredToken) & {
   xMentionCount?: number | null;
   jumlah_volume?: number | null;
 };
+
+class AntiRugBlockedError extends Error {}
 
 function tokenDecimals(token: AutoTradeToken): number {
   const raw = token.rawData;
@@ -172,7 +177,12 @@ async function notifyTradeFailureOnce(key: string, operation: "BUY" | "SELL", te
   });
 }
 
-async function openForUser(token: AutoTradeToken, trader: Awaited<ReturnType<typeof listAutoTradeConfigs>>[number], throwOnFailure = false): Promise<Awaited<ReturnType<typeof executeJupiterSwap>> | undefined> {
+async function openForUser(
+  token: AutoTradeToken,
+  trader: Awaited<ReturnType<typeof listAutoTradeConfigs>>[number],
+  throwOnFailure = false,
+  antiRugFeed?: FeedFilterSettings
+): Promise<Awaited<ReturnType<typeof executeJupiterSwap>> | undefined> {
   const telegramId = trader.telegramId;
   const lockKey = `${telegramId}:${token.address}`;
   const jupiterDiagnostics: JupiterSwapDiagnostic[] = [];
@@ -200,14 +210,23 @@ async function openForUser(token: AutoTradeToken, trader: Awaited<ReturnType<typ
       solBalanceKey = `${telegramId}:${wallet.walletAddress}`;
       solBalanceBeforeBuy = await getSolBalance(wallet.walletAddress);
       const priorInsufficientBalance = insufficientSolBalanceByWallet.get(solBalanceKey);
-      if (priorInsufficientBalance !== undefined && !balanceIncreasedSinceFailure(priorInsufficientBalance, solBalanceBeforeBuy)) {
-        const error = new Error("Auto BUY paused because the wallet balance has not increased since its last insufficient-lamports failure.");
+      if (priorInsufficientBalance && !canRetryAfterInsufficientBalanceFailure(
+        priorInsufficientBalance.balance,
+        priorInsufficientBalance.positionSize,
+        solBalanceBeforeBuy,
+        trader.solAmountTradePerPosition
+      )) {
+        console.warn(`Auto-buy retry paused after insufficient SOL | user=${telegramId} | token=${token.address} | balance=${solBalanceBeforeBuy.toFixed(9)} SOL | position=${trader.solAmountTradePerPosition.toFixed(9)} SOL`);
+        const error = new Error("Auto BUY paused after an insufficient-SOL failure; increase the wallet balance or lower the position size to an amount the wallet can cover.");
         if (throwOnFailure) throw error;
         return;
       }
       if (priorInsufficientBalance !== undefined) insufficientSolBalanceByWallet.delete(solBalanceKey);
       if (solBalanceBeforeBuy < trader.solAmountTradePerPosition) {
-        insufficientSolBalanceByWallet.set(solBalanceKey, solBalanceBeforeBuy);
+        insufficientSolBalanceByWallet.set(solBalanceKey, {
+          balance: solBalanceBeforeBuy,
+          positionSize: trader.solAmountTradePerPosition
+        });
         throw new Error(`Insufficient SOL balance for configured position: wallet has ${solBalanceBeforeBuy.toFixed(9)} SOL, position requires ${trader.solAmountTradePerPosition.toFixed(9)} SOL before network and account-creation costs.`);
       }
     }
@@ -215,6 +234,14 @@ async function openForUser(token: AutoTradeToken, trader: Awaited<ReturnType<typ
     const apiKey = await getUserGmgnApiKey(Number(telegramId));
     const security = await checkTokenSecurity(securityChain, token.address, true, apiKey);
     if (!security.safe) throw new Error(`Token blocked by CA security: ${security.reasons.join("; ")}`);
+    if (antiRugFeed?.antiRugEnabled) {
+      const assessment = await checkAntiRug(token.address, antiRugFeed);
+      if (assessment.status !== "pass") {
+        throw new AntiRugBlockedError(
+          `Automatic BUY blocked by Anti-Rug. ${formatAntiRugAssessment(assessment)}${assessment.status === "unavailable" ? ". The feed remains visible; no swap was sent because the RugCheck report could not be verified." : ""}`
+        );
+      }
+    }
     if (isSolanaTradeChain(chain)) {
       const buy = await executeJupiterSwap(wallet.encryptedPrivateKey, SOL_MINT, token.address, baseUnits(trader.solAmountTradePerPosition, SOL_DECIMALS), trader.statusDryRun, SOLANA_CHAIN_ID, undefined, (diagnostic) => jupiterDiagnostics.push(diagnostic));
       transactionConfirmed = !buy.dryRun;
@@ -255,7 +282,25 @@ async function openForUser(token: AutoTradeToken, trader: Awaited<ReturnType<typ
     return buy as unknown as Awaited<ReturnType<typeof executeJupiterSwap>>;
   } catch (error) {
     if (solBalanceKey && solBalanceBeforeBuy !== undefined && /insufficient lamports|insufficient funds/i.test(formatAutoTradeError(error))) {
-      insufficientSolBalanceByWallet.set(solBalanceKey, solBalanceBeforeBuy);
+      insufficientSolBalanceByWallet.set(solBalanceKey, {
+        balance: solBalanceBeforeBuy,
+        positionSize: trader.solAmountTradePerPosition
+      });
+    }
+    if (error instanceof AntiRugBlockedError) {
+      console.warn(`Auto-buy blocked by Anti-Rug | user=${telegramId} | token=${token.address} | ${error.message}`);
+      if (!throwOnFailure) {
+        await notifyAutoTradeResult(telegramId, {
+          operation: "BUY",
+          tokenAddress: token.address,
+          tokenSymbol: token.symbol,
+          status: "BLOCKED",
+          diagnostics: [],
+          summary: error.message
+        });
+      }
+      if (throwOnFailure) throw error;
+      return;
     }
     console.error(`Auto-trade BUY failed | user=${telegramId} | token=${token.address}:`, error);
     if (!throwOnFailure) await notifyTradeFailureOnce(`BUY:${telegramId}:${token.address}`, "BUY", telegramId, token.address, token.symbol, error, jupiterDiagnostics, transactionConfirmed);
@@ -268,13 +313,17 @@ async function openForUser(token: AutoTradeToken, trader: Awaited<ReturnType<typ
 export async function handleTokenForAutoTrade(token: AutoTradeToken, stage: "completed" | "unbounded", recipientIds?: readonly number[]): Promise<void> {
   const allowedRecipients = recipientIds ? new Set(recipientIds.map(String)) : undefined;
   const traders = await listAutoTradeConfigs();
-  for (const trader of traders) {
-    if (allowedRecipients && !allowedRecipients.has(trader.telegramId.toString())) continue;
-    const feed = await getUserFeedConfig(Number(trader.telegramId));
-    if (!passesFeedFilters(feed, token, stage)) continue;
-    if (!isSolanaTradeChain(token.chain ?? config.GMGN_CHAIN)) continue;
-    await openForUser(token, trader);
-  }
+  await forEachConcurrent(traders, AUTO_TRADE_CONCURRENCY, async (trader) => {
+    try {
+      if (allowedRecipients && !allowedRecipients.has(trader.telegramId.toString())) return;
+      const feed = await getUserFeedConfig(Number(trader.telegramId));
+      if (!passesFeedFilters(feed, token, stage)) return;
+      if (!isSolanaTradeChain(token.chain ?? config.GMGN_CHAIN)) return;
+      await openForUser(token, trader, false, feed);
+    } catch (error) {
+      console.error(`Auto-trade candidate processing failed | user=${trader.telegramId} | token=${token.address}:`, error);
+    }
+  });
 }
 
 export async function manualBuyForUser(tokenAddress: string, telegramId: number): Promise<Awaited<ReturnType<typeof executeJupiterSwap>>> {
@@ -283,7 +332,7 @@ export async function manualBuyForUser(tokenAddress: string, telegramId: number)
   const token: UnboundedDiscoveredToken = {
     address: tokenAddress,
     chain: selectedTradeChain(feed.chain),
-    launchpad: feed.chain === "STONK" || feed.chain === "ROBINHOOD" ? "stonkfun" : "pumpfun",
+    launchpad: "unknown",
     progress: 0,
     tokenCreatedAt: new Date(),
     rawData: {}
@@ -569,32 +618,41 @@ async function pollOpenPositions(): Promise<void> {
   pollInProgress = true;
   try {
     const traders = await listAutoTradeConfigs();
-    for (const trader of traders) {
-      const user = await getTelegramUser(Number(trader.telegramId));
-      if (!user) continue;
-      const positions = await listOpenTradePositions(Number(trader.telegramId));
-      for (const position of positions) {
-        if (Date.now() < (positionMonitorRetryAt.get(position.id) ?? 0)) continue;
-        try {
-          await monitorPosition(position, trader, user);
-          positionMonitorRetryAt.delete(position.id);
-          positionMonitorFailures.delete(position.id);
-        }
-        catch (error) {
-          const noAvailableRoute = isJupiterNoLiquidityError(error);
-          const profitGuardBlocked = isJupiterSellProfitGuardError(error);
-          const thresholdSell = retryThresholdSellEveryPoll.has(position.id);
-          const failureCount = (positionMonitorFailures.get(position.id) ?? 0) + 1;
-          positionMonitorFailures.set(position.id, failureCount);
-          const retryDelay = thresholdSell || profitGuardBlocked
-            ? POSITION_POLL_MS
-            : Math.min(POSITION_MONITOR_RETRY_MS * 2 ** (failureCount - 1), MAX_POSITION_MONITOR_RETRY_MS);
-          positionMonitorRetryAt.set(position.id, noAvailableRoute && !thresholdSell ? Number.MAX_SAFE_INTEGER : Date.now() + retryDelay);
-          console.error(`Auto-trade monitor failed | user=${trader.telegramId} | position=${position.id}:`, error);
-          await notifyTradeFailureOnce(`SELL:${position.telegramId}:${position.id}`, "SELL", position.telegramId, position.tokenAddress, position.tokenSymbol, error);
-        }
+    const monitorJobs: Array<{
+      trader: typeof traders[number];
+      user: NonNullable<Awaited<ReturnType<typeof getTelegramUser>>>;
+      position: Awaited<ReturnType<typeof listOpenTradePositions>>[number];
+    }> = [];
+    await forEachConcurrent(traders, AUTO_TRADE_CONCURRENCY, async (trader) => {
+      try {
+        const user = await getTelegramUser(Number(trader.telegramId));
+        if (!user) return;
+        const positions = await listOpenTradePositions(Number(trader.telegramId));
+        for (const position of positions) monitorJobs.push({ trader, user, position });
+      } catch (error) {
+        console.error(`Auto-trade position lookup failed | user=${trader.telegramId}:`, error);
       }
-    }
+    });
+    await forEachConcurrent(monitorJobs, AUTO_TRADE_CONCURRENCY, async ({ trader, user, position }) => {
+      if (Date.now() < (positionMonitorRetryAt.get(position.id) ?? 0)) return;
+      try {
+        await monitorPosition(position, trader, user);
+        positionMonitorRetryAt.delete(position.id);
+        positionMonitorFailures.delete(position.id);
+      } catch (error) {
+        const noAvailableRoute = isJupiterNoLiquidityError(error);
+        const profitGuardBlocked = isJupiterSellProfitGuardError(error);
+        const thresholdSell = retryThresholdSellEveryPoll.has(position.id);
+        const failureCount = (positionMonitorFailures.get(position.id) ?? 0) + 1;
+        positionMonitorFailures.set(position.id, failureCount);
+        const retryDelay = thresholdSell || profitGuardBlocked
+          ? POSITION_POLL_MS
+          : Math.min(POSITION_MONITOR_RETRY_MS * 2 ** (failureCount - 1), MAX_POSITION_MONITOR_RETRY_MS);
+        positionMonitorRetryAt.set(position.id, noAvailableRoute && !thresholdSell ? Number.MAX_SAFE_INTEGER : Date.now() + retryDelay);
+        console.error(`Auto-trade monitor failed | user=${trader.telegramId} | position=${position.id}:`, error);
+        await notifyTradeFailureOnce(`SELL:${position.telegramId}:${position.id}`, "SELL", position.telegramId, position.tokenAddress, position.tokenSymbol, error);
+      }
+    });
     positionPollFailures = 0;
     positionPollRetryAt = 0;
   } catch (error) {

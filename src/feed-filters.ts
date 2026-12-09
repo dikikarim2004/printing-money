@@ -14,6 +14,9 @@ export type FeedFilterSettings = {
   completedMaxMarketCap: number;
   completedMinVolume24h: number;
   completedMinHolderCount: number;
+  antiRugEnabled: boolean;
+  antiRugMaxTop10HolderPercent: number;
+  antiRugMinLiquidityLockPercent: number;
   unboundedTypes: string;
   unboundedLimit: number;
   unboundedMaxBundlerRate: number;
@@ -99,20 +102,8 @@ function meetsMinimumBondingCurveProgress(progress: number | undefined, minimumP
 
 export function getFeedFilterRejections(feed: FeedFilterSettings, token: FeedCandidate, stage: FeedStage): string[] {
   const reasons: string[] = [];
-  const isStonk = token.launchpad === "stonkfun" || token.chain === "stonk";
-  const feedWantsStonk = feed.chain === "STONK" || feed.chain === "ROBINHOOD";
-  if (isStonk !== feedWantsStonk) return ["source"];
-  if (feedWantsStonk) {
-    const minTokenAge = stage === "completed" ? feed.completedMinTokenAgeHours : feed.unboundedMinTokenAgeHours;
-    const minHolderCount = stage === "completed" ? feed.completedMinHolderCount : feed.unboundedMinHolderCount;
-    if (!meetsMinimumAge(token.tokenCreatedAt, minTokenAge)) reasons.push("minimum token age");
-    if (!meetsMinimumHolderCount(token.rawData, minHolderCount)) reasons.push("minimum holder count");
-    if (stage === "unbounded" && !meetsMinimumBondingCurveProgress(token.progress, feed.unboundedMinBondingCurveProgressPercent)) {
-      reasons.push("minimum bonding-curve progress");
-    }
-    return reasons;
-  }
-  if ((token.chain ?? config.GMGN_CHAIN) !== config.GMGN_CHAIN) return ["source"];
+  const tokenChain = token.chain ?? config.GMGN_CHAIN;
+  if (tokenChain !== config.GMGN_CHAIN && tokenChain !== "stonk") return ["source"];
 
   const bundlerRate = gmgnBundlerRate(token.rawData);
   if (stage === "completed") {
@@ -166,8 +157,6 @@ export function getFeedFilterDiagnostics(
 ): FeedFilterDiagnostic[] {
   const rejections = getFeedFilterRejections(feed, token, stage);
   const sourceMismatch = rejections.includes("source");
-  const isStonk = token.launchpad === "stonkfun" || token.chain === "stonk";
-  const feedWantsStonk = feed.chain === "STONK" || feed.chain === "ROBINHOOD";
   const data = record(token.rawData);
   const categories = data?._gmgnCategories;
   const categoryValue = Array.isArray(categories)
@@ -183,32 +172,14 @@ export function getFeedFilterDiagnostics(
       ? "not reported"
       : `${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}${suffix}`;
   const rows: Array<{ name: string; actual: string; requirement: string; reason?: string }> = [];
-  const sourceName = isStonk ? "STONK" : "SOLANA";
-  const selectedSource = feedWantsStonk ? "STONK" : "SOLANA";
   rows.push({
     name: "Feed source",
-    actual: `${sourceName} (chain ${token.chain ?? config.GMGN_CHAIN})`,
-    requirement: selectedSource,
+    actual: `Solana launchpad ${token.launchpad ?? "not reported"} (chain ${token.chain ?? config.GMGN_CHAIN})`,
+    requirement: "SOLANA",
     reason: "source"
   });
 
-  if (feedWantsStonk) {
-    const minTokenAge = stage === "completed" ? feed.completedMinTokenAgeHours : feed.unboundedMinTokenAgeHours;
-    const minHolderCount = stage === "completed" ? feed.completedMinHolderCount : feed.unboundedMinHolderCount;
-    const holderCount = gmgnHolderCount(token.rawData);
-    rows.push(
-      { name: "Minimum token age", actual: ageHours(token.tokenCreatedAt), requirement: `>= ${displayNumber(minTokenAge, "h")}`, reason: "minimum token age" },
-      { name: "Minimum holders", actual: holderCount === undefined ? "not reported" : String(holderCount), requirement: `>= ${minHolderCount}`, reason: "minimum holder count" }
-    );
-    if (stage === "unbounded") {
-      rows.push({
-        name: "Minimum bonding progress",
-        actual: displayNumber(token.progress === undefined ? undefined : token.progress * 100, "%"),
-        requirement: `>= ${displayNumber(feed.unboundedMinBondingCurveProgressPercent, "%")}`,
-        reason: "minimum bonding-curve progress"
-      });
-    }
-  } else if (stage === "completed") {
+  if (stage === "completed") {
     const bundlerRate = gmgnBundlerRate(token.rawData);
     const holderCount = gmgnHolderCount(token.rawData);
     rows.push(
@@ -245,7 +216,7 @@ export function getFeedFilterDiagnostics(
     );
   }
 
-  return rows.map(({ name, actual, requirement, reason }) => ({
+  const diagnostics: FeedFilterDiagnostic[] = rows.map(({ name, actual, requirement, reason }) => ({
     name,
     actual,
     requirement,
@@ -257,5 +228,14 @@ export function getFeedFilterDiagnostics(
           ? "not-evaluated"
           : rejections.includes(reason) ? "fail" : "pass"
   }));
+  if (feed.antiRugEnabled) {
+    diagnostics.push({
+      name: "Anti-Rug",
+      actual: "checked only during automatic BUY",
+      requirement: `authorities disabled; Top 10 <= ${displayNumber(feed.antiRugMaxTop10HolderPercent, "%")}; LP lock >= ${displayNumber(feed.antiRugMinLiquidityLockPercent, "%")}; insiders = 0; score_normalised < 21`,
+      status: "info"
+    });
+  }
+  return diagnostics;
 }
 

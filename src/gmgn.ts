@@ -9,6 +9,9 @@ const execFileAsync = promisify(execFile);
 const gmgnBlockedUntil = new Map<string, number>();
 const gmgnLastRequestAt = new Map<string, number>();
 const gmgnRequestQueues = new Map<string, Promise<void>>();
+let gmgnIpBlockedUntil = 0;
+let gmgnIpLastRequestAt = 0;
+let gmgnIpRequestQueue: Promise<void> = Promise.resolve();
 const MIN_GMGN_REQUEST_DELAY_MS = 10_000;
 const tokenSecurityCache = new Map<string, { expiresAt: number; result: TokenSecurityResult }>();
 const pendingTokenSecurity = new Map<string, Promise<TokenSecurityResult>>();
@@ -21,7 +24,14 @@ export function gmgnCredentialScope(apiKey?: string): string {
 }
 
 export function isGmgnCoolingDown(apiKey?: string): boolean {
-  return Date.now() < (gmgnBlockedUntil.get(gmgnCredentialScope(apiKey)) ?? 0);
+  return Date.now() < Math.max(gmgnIpBlockedUntil, gmgnBlockedUntil.get(gmgnCredentialScope(apiKey)) ?? 0);
+}
+
+function launchpadIdentifier(platform?: string): string | undefined {
+  if (!platform) return undefined;
+  if (/^pump\.?fun$/i.test(platform)) return "pumpfun";
+  if (/^stonkfun$/i.test(platform)) return "stonkfun";
+  return platform.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
 export function safeGmgnErrorMessage(error: unknown, apiKey?: string): string {
@@ -39,28 +49,45 @@ async function runGmgn(args: string[], apiKey?: string): Promise<string> {
   gmgnRequestQueues.set(scope, new Promise<void>((resolve) => { release = resolve; }));
   await previous;
   try {
-    const blockedUntil = gmgnBlockedUntil.get(scope) ?? 0;
-    if (Date.now() < blockedUntil) throw new Error(`GMGN request cooldown active until ${new Date(blockedUntil).toISOString()}`);
-    const requestDelayMs = Math.max(MIN_GMGN_REQUEST_DELAY_MS, config.GMGN_REQUEST_DELAY_MS);
-    const lastRequestAt = gmgnLastRequestAt.get(scope) ?? 0;
-    const waitMs = Math.max(0, requestDelayMs - (Date.now() - lastRequestAt));
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    const latestBlockedUntil = gmgnBlockedUntil.get(scope) ?? 0;
-    if (Date.now() < latestBlockedUntil) throw new Error(`GMGN request cooldown active until ${new Date(latestBlockedUntil).toISOString()}`);
-    const { stdout } = await execFileAsync(config.GMGN_CLI_BIN, args, {
-      env: { ...process.env, ...(effectiveApiKey ? { GMGN_API_KEY: effectiveApiKey } : {}) },
-      maxBuffer: 10 * 1024 * 1024
-    });
-    return stdout;
-  } catch (error) {
-    const detail = safeGmgnErrorMessage(error, effectiveApiKey);
-    if (/HTTP 429|RATE_LIMIT_BANNED|rate limit/i.test(detail)) {
-      gmgnBlockedUntil.set(scope, Math.max(gmgnBlockedUntil.get(scope) ?? 0, Date.now() + config.GMGN_RATE_LIMIT_COOLDOWN_MS));
-      console.error(`GMGN rate limit detected | credential=${scope.slice(0, 12)} | requests using this key paused for at least ${config.GMGN_RATE_LIMIT_COOLDOWN_MS}ms`);
+    const previousIpRequest = gmgnIpRequestQueue;
+    let releaseIp!: () => void;
+    gmgnIpRequestQueue = new Promise<void>((resolve) => { releaseIp = resolve; });
+    await previousIpRequest;
+    try {
+      const blockedUntil = Math.max(gmgnIpBlockedUntil, gmgnBlockedUntil.get(scope) ?? 0);
+      if (Date.now() < blockedUntil) throw new Error(`GMGN request cooldown active until ${new Date(blockedUntil).toISOString()}`);
+      const requestDelayMs = Math.max(MIN_GMGN_REQUEST_DELAY_MS, config.GMGN_REQUEST_DELAY_MS);
+      const lastRequestAt = Math.max(gmgnIpLastRequestAt, gmgnLastRequestAt.get(scope) ?? 0);
+      const waitMs = Math.max(0, requestDelayMs - (Date.now() - lastRequestAt));
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      const latestBlockedUntil = Math.max(gmgnIpBlockedUntil, gmgnBlockedUntil.get(scope) ?? 0);
+      if (Date.now() < latestBlockedUntil) throw new Error(`GMGN request cooldown active until ${new Date(latestBlockedUntil).toISOString()}`);
+      try {
+        const { stdout } = await execFileAsync(config.GMGN_CLI_BIN, args, {
+          env: { ...process.env, ...(effectiveApiKey ? { GMGN_API_KEY: effectiveApiKey } : {}) },
+          maxBuffer: 10 * 1024 * 1024
+        });
+        return stdout;
+      } catch (error) {
+        const detail = safeGmgnErrorMessage(error, effectiveApiKey);
+        if (/HTTP 429|RATE_LIMIT_BANNED|rate limit/i.test(detail)) {
+          const cooldownUntil = Date.now() + config.GMGN_RATE_LIMIT_COOLDOWN_MS;
+          gmgnBlockedUntil.set(scope, Math.max(gmgnBlockedUntil.get(scope) ?? 0, cooldownUntil));
+          if (/\bIP\b.*(?:rate limit|temporarily banned|banned)/i.test(detail)) {
+            gmgnIpBlockedUntil = Math.max(gmgnIpBlockedUntil, cooldownUntil);
+            console.error(`GMGN IP-level rate limit detected | requests using all keys paused for at least ${config.GMGN_RATE_LIMIT_COOLDOWN_MS}ms`);
+          } else {
+            console.error(`GMGN rate limit detected | credential=${scope.slice(0, 12)} | requests using this key paused for at least ${config.GMGN_RATE_LIMIT_COOLDOWN_MS}ms`);
+          }
+        }
+        throw error;
+      }
+    } finally {
+      gmgnLastRequestAt.set(scope, Date.now());
+      gmgnIpLastRequestAt = Date.now();
+      releaseIp();
     }
-    throw error;
   } finally {
-    gmgnLastRequestAt.set(scope, Date.now());
     release();
   }
 }
@@ -229,7 +256,8 @@ function normalizeToken(
   record: Record<string, unknown>,
   chain = config.GMGN_CHAIN,
   maxBondingAgeHours = config.GMGN_COMPLETED_MAX_BONDING_AGE_HOURS,
-  maxTokenAgeHours = config.GMGN_COMPLETED_MAX_TOKEN_AGE_HOURS
+  maxTokenAgeHours = config.GMGN_COMPLETED_MAX_TOKEN_AGE_HOURS,
+  launchpadPlatform?: string
 ): DiscoveredToken | null {
   const address = firstString(record, ["address", "token_address", "tokenAddress", "ca"]);
   // launchpad_status 1 + complete_timestamp > 0 is the verified, authoritative 100%-completed signal;
@@ -254,6 +282,7 @@ function normalizeToken(
     address,
     symbol: firstString(record, ["symbol", "token_symbol"]),
     name: firstString(record, ["name", "token_name"]),
+    launchpad: launchpadIdentifier(launchpadPlatform),
     bondingAt,
     isOnCurve,
     twitterUrl: firstString(record, ["twitter", "twitter_username", "twitter_url"]),
@@ -277,6 +306,8 @@ export type DiscoveryResult<T> = { tokens: T[]; reliable: boolean };
 export type GmgnRuntimeOptions = {
   chain?: string;
   apiKey?: string;
+  launchpadPlatform?: string;
+  completedResultLimit?: number;
   completedTypes?: string;
   completedLimit?: number;
   completedMaxBundlerRate?: number;
@@ -288,10 +319,52 @@ export type GmgnRuntimeOptions = {
   unboundedMaxRugRatio?: number;
   unboundedMinVolume24h?: number;
   unboundedMaxTokenAgeHours?: number;
+  unboundedResultLimit?: number;
 };
 
 function selectedCategories(value: string | undefined, defaults: readonly string[]): string[] {
   return value === undefined ? [...defaults] : value.split(",").map((category) => category.trim()).filter(Boolean);
+}
+
+export function buildMarketTrenchesArgs(
+  chain: string,
+  categories: readonly string[],
+  limit: number,
+  maxBundlerRate: number,
+  additionalArgs: readonly string[] = [],
+  launchpadPlatform?: string
+): string[] {
+  return [
+    "market", "trenches", "--chain", chain, "--type", ...categories,
+    "--limit", String(limit), "--max-bundler-rate", String(maxBundlerRate),
+    ...additionalArgs, "--sort-by", "volume_24h", "--direction", "desc",
+    ...(launchpadPlatform ? ["--launchpad-platform", launchpadPlatform] : []),
+    "--raw"
+  ];
+}
+
+export function distributeLaunchpadLimit(totalLimit: number, launchpads: readonly string[]): Map<string, number> {
+  const total = Math.max(0, Math.floor(totalLimit));
+  if (!launchpads.length) return new Map();
+  const base = Math.floor(total / launchpads.length);
+  const remainder = total % launchpads.length;
+  return new Map(launchpads.map((launchpad, index) => [launchpad, base + Number(index < remainder)]));
+}
+
+export function sortTokensByVolumeDescending<T extends { volume24h?: number }>(tokens: readonly T[]): T[] {
+  return tokens
+    .map((token, index) => ({ token, index, volume: typeof token.volume24h === "number" && Number.isFinite(token.volume24h) ? token.volume24h : Number.NEGATIVE_INFINITY }))
+    .sort((a, b) => b.volume - a.volume || a.index - b.index)
+    .map(({ token }) => token);
+}
+
+export function sortGroupedTokensByVolume<T extends { volume24h?: number }, G>(
+  groups: readonly { group: G; tokens: readonly T[] }[]
+): Array<{ group: G; token: T }> {
+  const candidates = groups.flatMap(({ group, tokens }) =>
+    tokens.map((token) => ({ group, token, volume24h: token.volume24h }))
+  );
+  return sortTokensByVolumeDescending(candidates).map(({ group, token }) => ({ group, token }));
 }
 
 export async function discoverBondingCurveTokens(options: GmgnRuntimeOptions = {}): Promise<DiscoveryResult<DiscoveredToken>> {
@@ -299,7 +372,14 @@ export async function discoverBondingCurveTokens(options: GmgnRuntimeOptions = {
   const chain = options.chain ?? config.GMGN_CHAIN;
   const categories = selectedCategories(options.completedTypes, ON_CURVE_CATEGORIES);
   if (!categories.length) return { tokens: [], reliable: true };
-  const args = ["market", "trenches", "--chain", chain, "--type", ...categories, ...(chain === config.GMGN_CHAIN ? ["--launchpad-platform", config.GMGN_LAUNCHPAD] : []), "--limit", String(options.completedLimit ?? config.GMGN_COMPLETED_LIMIT), "--max-bundler-rate", String(options.completedMaxBundlerRate ?? config.GMGN_COMPLETED_MAX_BUNDLER_RATE), "--raw"];
+  const args = buildMarketTrenchesArgs(
+    chain,
+    categories,
+    Math.min(80, options.completedLimit ?? config.GMGN_COMPLETED_LIMIT),
+    options.completedMaxBundlerRate ?? config.GMGN_COMPLETED_MAX_BUNDLER_RATE,
+    [],
+    options.launchpadPlatform
+  );
   const stdout = await runGmgn(args, options.apiKey);
   let payload: unknown;
   try {
@@ -307,7 +387,10 @@ export async function discoverBondingCurveTokens(options: GmgnRuntimeOptions = {
   } catch {
     throw new Error("GMGN CLI returned non-JSON output");
   }
-  const candidates = recordsFromPayload(payload, categories).map((record) => normalizeToken(record, chain, options.completedMaxBondingAgeHours, options.completedMaxTokenAgeHours)).filter((token): token is DiscoveredToken => token !== null);
+  const candidates = sortTokensByVolumeDescending(recordsFromPayload(payload, categories)
+    .map((record) => normalizeToken(record, chain, options.completedMaxBondingAgeHours, options.completedMaxTokenAgeHours, options.launchpadPlatform))
+    .filter((token): token is DiscoveredToken => token !== null))
+    .slice(0, options.completedResultLimit ?? Number.POSITIVE_INFINITY);
   const dexPaidChecks = chain === config.GMGN_CHAIN
     ? await mapSequentialWithDelay(candidates, config.GMGN_DEXSCREENER_REQUEST_DELAY_MS, (token) => isDexScreenerPaid(chain, token.address))
     : candidates.map(() => ({ paid: true, checked: true }));
@@ -324,7 +407,8 @@ const UNBOUNDED_CATEGORIES = ["new_creation", "near_completion"] as const;
 function normalizeUnboundedToken(
   record: Record<string, unknown>,
   chain = config.GMGN_CHAIN,
-  maxTokenAgeHours = config.GMGN_UNBOUNDED_MAX_TOKEN_AGE_HOURS
+  maxTokenAgeHours = config.GMGN_UNBOUNDED_MAX_TOKEN_AGE_HOURS,
+  launchpadPlatform?: string
 ): UnboundedDiscoveredToken | null {
   const address = firstString(record, ["address", "token_address", "tokenAddress", "ca"]);
   const completeTimestamp = record.complete_timestamp;
@@ -346,6 +430,7 @@ function normalizeUnboundedToken(
     address,
     symbol: firstString(record, ["symbol", "token_symbol"]),
     name: firstString(record, ["name", "token_name"]),
+    launchpad: launchpadIdentifier(launchpadPlatform),
     progress,
     rugRatio,
     twitterUrl: firstString(record, ["twitter", "twitter_username", "twitter_url"]),
@@ -366,7 +451,14 @@ export async function discoverUnboundedTokens(options: GmgnRuntimeOptions = {}):
   const minVolume = options.unboundedMinVolume24h ?? config.GMGN_UNBOUNDED_MIN_VOLUME_24H;
   const categories = selectedCategories(options.unboundedTypes, UNBOUNDED_CATEGORIES);
   if (!categories.length) return { tokens: [], reliable: true };
-  const args = ["market", "trenches", "--chain", chain, "--type", ...categories, ...(chain === config.GMGN_CHAIN ? ["--launchpad-platform", config.GMGN_LAUNCHPAD] : []), "--limit", String(options.unboundedLimit ?? config.GMGN_UNBOUNDED_LIMIT), "--max-bundler-rate", String(options.unboundedMaxBundlerRate ?? config.GMGN_UNBOUNDED_MAX_BUNDLER_RATE), "--max-rug-ratio", String(options.unboundedMaxRugRatio ?? config.GMGN_UNBOUNDED_MAX_RUG_RATIO), "--min-volume-24h", String(minVolume), "--raw"];
+  const args = buildMarketTrenchesArgs(
+    chain,
+    categories,
+    Math.min(80, options.unboundedLimit ?? config.GMGN_UNBOUNDED_LIMIT),
+    options.unboundedMaxBundlerRate ?? config.GMGN_UNBOUNDED_MAX_BUNDLER_RATE,
+    ["--max-rug-ratio", String(options.unboundedMaxRugRatio ?? config.GMGN_UNBOUNDED_MAX_RUG_RATIO), "--min-volume-24h", String(minVolume)],
+    options.launchpadPlatform
+  );
   const stdout = await runGmgn(args, options.apiKey);
   let payload: unknown;
   try {
@@ -374,7 +466,10 @@ export async function discoverUnboundedTokens(options: GmgnRuntimeOptions = {}):
   } catch {
     throw new Error("GMGN CLI returned non-JSON output");
   }
-  const candidates = recordsFromPayload(payload, categories).map((record) => normalizeUnboundedToken(record, chain, options.unboundedMaxTokenAgeHours)).filter((token): token is UnboundedDiscoveredToken => token !== null);
+  const candidates = sortTokensByVolumeDescending(recordsFromPayload(payload, categories)
+    .map((record) => normalizeUnboundedToken(record, chain, options.unboundedMaxTokenAgeHours, options.launchpadPlatform))
+    .filter((token): token is UnboundedDiscoveredToken => token !== null))
+    .slice(0, options.unboundedResultLimit ?? Number.POSITIVE_INFINITY);
   const dexPaidChecks = chain === config.GMGN_CHAIN
     ? await mapSequentialWithDelay(candidates, config.GMGN_DEXSCREENER_REQUEST_DELAY_MS, (token) => isDexScreenerPaid(chain, token.address))
     : candidates.map(() => ({ paid: true, checked: true }));

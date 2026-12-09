@@ -59,6 +59,16 @@ export function balanceIncreasedSinceFailure(balanceAtFailure: number, currentBa
   return currentBalance > balanceAtFailure;
 }
 
+export function canRetryAfterInsufficientBalanceFailure(
+  balanceAtFailure: number,
+  positionSizeAtFailure: number,
+  currentBalance: number,
+  currentPositionSize: number
+): boolean {
+  return balanceIncreasedSinceFailure(balanceAtFailure, currentBalance)
+    || (currentPositionSize < positionSizeAtFailure && currentBalance >= currentPositionSize);
+}
+
 export function fullPositionSellAmount(positionTokenAmount: number): number {
   if (!Number.isFinite(positionTokenAmount) || positionTokenAmount <= 0) throw new Error("Open position has no valid remaining token amount");
   return positionTokenAmount;

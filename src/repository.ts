@@ -11,7 +11,8 @@ export const prisma = new PrismaClient();
 export const pumpUrl = (address: string) => `https://pump.fun/coin/${encodeURIComponent(address)}`;
 export const tokenUrl = (chain: string, address: string, launchpad?: string) => {
   if (launchpad === "stonkfun" || chain === "stonk") return `https://stonkfun.xyz/token/${encodeURIComponent(address)}`;
-  if (chain === config.GMGN_CHAIN) return pumpUrl(address);
+  if (launchpad === "pumpfun" && chain === config.GMGN_CHAIN) return pumpUrl(address);
+  if (chain === config.GMGN_CHAIN) return `https://solscan.io/token/${encodeURIComponent(address)}`;
   const template = config.ROBINHOOD_TOKEN_URL_TEMPLATE;
   if (/gmgn\.ai\.robinhood|ponsfamily/i.test(template)) return pumpUrl(address);
   return template.replaceAll("{chain}", encodeURIComponent(chain)).replaceAll("{address}", encodeURIComponent(address));
@@ -22,7 +23,7 @@ function normalizedTokenData(rawData: unknown, chain: string, launchpad?: string
   const source = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
     ? parsed as Record<string, unknown>
     : { sourceData: parsed };
-  const resolvedLaunchpad = launchpad ?? (chain === "stonk" ? "stonkfun" : "pumpfun");
+  const resolvedLaunchpad = launchpad ?? (chain === "stonk" ? "stonkfun" : "unknown");
   return { ...source, _feedSource: resolvedLaunchpad } as Prisma.InputJsonValue;
 }
 
@@ -34,18 +35,18 @@ function launchpadWhere(source?: string) {
     ] };
   }
   if (source === "sol" || source === "SOLANA" || source === "PUMPFUN" || source === "pumpfun") {
-    return { OR: [
-      { chain: "sol", NOT: { rawData: { path: ["_feedSource"], equals: "stonkfun" } } },
-      { chain: "sol", rawData: { path: ["_feedSource"], equals: "pumpfun" } }
-    ] };
+    return { OR: [{ chain: "sol" }, { chain: "stonk" }] };
   }
   return source ? { chain: source } : {};
 }
 
-function storedLaunchpad(chain: string, rawData: Prisma.JsonValue): "pumpfun" | "stonkfun" {
+function storedLaunchpad(chain: string, rawData: Prisma.JsonValue): "pumpfun" | "stonkfun" | "unknown" {
   if (chain === "stonk") return "stonkfun";
-  if (rawData !== null && typeof rawData === "object" && !Array.isArray(rawData) && (rawData as Record<string, Prisma.JsonValue>)._feedSource === "stonkfun") return "stonkfun";
-  return "pumpfun";
+  if (rawData !== null && typeof rawData === "object" && !Array.isArray(rawData)) {
+    const source = (rawData as Record<string, Prisma.JsonValue>)._feedSource;
+    if (source === "stonkfun" || source === "pumpfun") return source;
+  }
+  return "unknown";
 }
 
 export async function getUnboundedVolumes(tokens: Array<{ address: string; chain: string }>): Promise<Map<string, number | null>> {
@@ -64,12 +65,20 @@ export async function saveToken(token: DiscoveredToken, social: SocialEnrichment
   const initialVolume = preCompletionVolume ?? token.volume24h ?? null;
   await prisma.token.upsert({
     where: { address_chain: { address: token.address, chain } },
-    // marketCap is frozen at the 100%-completion snapshot (same rationale as jumlah_volume above); athMarketCap
-    // is refreshed every scan since it is a genuine all-time-high that can only grow, never regress.
+    // marketCap is frozen at the 100%-completion snapshot (same rationale as jumlah_volume above); a reported
+    // athMarketCap refreshes the stored all-time high, while an unavailable lookup preserves the last value.
     create: { address: token.address, chain, symbol: token.symbol, name: token.name, bondingAt: token.bondingAt, isOnCurve: token.isOnCurve, pumpUrl: tokenUrl(chain, token.address, token.launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, jumlah_volume: initialVolume, rugRatio: token.rugRatio, marketCap: token.marketCap ?? null, athMarketCap: athMarketCap ?? null, tokenCreatedAt: token.tokenCreatedAt, rawData },
-    update: { chain, symbol: token.symbol, name: token.name, bondingAt: token.bondingAt, isOnCurve: token.isOnCurve, pumpUrl: tokenUrl(chain, token.address, token.launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, rugRatio: token.rugRatio, athMarketCap: athMarketCap ?? null, rawData }
+    update: { chain, symbol: token.symbol, name: token.name, bondingAt: token.bondingAt, isOnCurve: token.isOnCurve, pumpUrl: tokenUrl(chain, token.address, token.launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, rugRatio: token.rugRatio, ...(athMarketCap !== undefined ? { athMarketCap } : {}), rawData }
   });
   return { isNew: !existing };
+}
+
+export async function updateStoredAthMarketCap(address: string, chain: string, athMarketCap: number, feed: "completed" | "unbounded"): Promise<void> {
+  if (!Number.isFinite(athMarketCap)) throw new Error("Cannot store a non-finite ATH market cap");
+  const result = feed === "completed"
+    ? await prisma.token.updateMany({ where: { address, chain }, data: { athMarketCap } })
+    : await prisma.tokenUnboundedFilter.updateMany({ where: { address, chain }, data: { athMarketCap } });
+  if (result.count !== 1) throw new Error(`Expected one ${feed} token row for ${chain}:${address}, updated ${result.count}`);
 }
 
 export async function updateStoredTokenSecurity(address: string, chain: string, result: TokenSecurityResult, feed: "completed" | "unbounded"): Promise<void> {
@@ -100,7 +109,7 @@ export async function registerTelegramUser(telegramId: number, username?: string
     create: { telegramId: BigInt(telegramId), username, walletAddress: wallet.address, encryptedPrivateKey: wallet.encryptedPrivateKey },
     update: { username }
   });
-  await prisma.userFeedConfig.upsert({ where: { telegramId: BigInt(telegramId) }, create: { telegramId: BigInt(telegramId), chain: "STONK" }, update: {} });
+  await prisma.userFeedConfig.upsert({ where: { telegramId: BigInt(telegramId) }, create: { telegramId: BigInt(telegramId), chain: "SOLANA" }, update: {} });
   await ensureChainWallets(telegramId);
   return user;
 }
@@ -132,7 +141,7 @@ export function getTelegramUser(telegramId: number) {
 }
 
 export function getUserFeedConfig(telegramId: number) {
-  return prisma.userFeedConfig.upsert({ where: { telegramId: BigInt(telegramId) }, create: { telegramId: BigInt(telegramId), chain: "STONK" }, update: {} });
+  return prisma.userFeedConfig.upsert({ where: { telegramId: BigInt(telegramId) }, create: { telegramId: BigInt(telegramId), chain: "SOLANA" }, update: {} });
 }
 
 export async function getUserGmgnApiKey(telegramId: number): Promise<string | undefined> {
@@ -304,20 +313,28 @@ export function hasNextPage(page: number, pageSize = 10, withinHours?: number, m
 export async function saveUnboundedToken(token: UnboundedDiscoveredToken, social: SocialEnrichment, athMarketCap?: number | null): Promise<{ isNew: boolean }> {
   const rawData = normalizedTokenData(token.rawData, token.chain ?? config.GMGN_CHAIN, token.launchpad);
   const chain = token.chain ?? config.GMGN_CHAIN;
-  const launchpad = token.launchpad ?? (chain === "stonk" ? "stonkfun" : "pumpfun");
+  const launchpad = token.launchpad ?? (chain === "stonk" ? "stonkfun" : "unknown");
   const existing = await prisma.tokenUnboundedFilter.findUnique({ where: { address_chain: { address: token.address, chain } }, select: { address: true } });
   await prisma.tokenUnboundedFilter.upsert({
     where: { address_chain: { address: token.address, chain } },
     create: { address: token.address, chain, symbol: token.symbol, name: token.name, progress: token.progress, rugRatio: token.rugRatio, marketCap: token.marketCap ?? null, athMarketCap: athMarketCap ?? null, pumpUrl: tokenUrl(chain, token.address, launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h, tokenCreatedAt: token.tokenCreatedAt, rawData },
-    update: { chain, symbol: token.symbol, name: token.name, progress: token.progress, rugRatio: token.rugRatio, marketCap: token.marketCap ?? null, athMarketCap: athMarketCap ?? null, pumpUrl: tokenUrl(chain, token.address, launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h, rawData }
+    update: { chain, symbol: token.symbol, name: token.name, progress: token.progress, rugRatio: token.rugRatio, marketCap: token.marketCap ?? null, ...(athMarketCap !== undefined ? { athMarketCap } : {}), pumpUrl: tokenUrl(chain, token.address, launchpad), twitterUrl: social.twitterUrl ?? token.twitterUrl, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h, rawData }
   });
   return { isNew: !existing };
 }
 
 const approvedSecurityFilter = { rawData: { path: ["_securityCheck", "safe"], equals: true } };
+const excludeStonkUnboundedSource = {
+  NOT: {
+    OR: [
+      { chain: "stonk" },
+      { rawData: { path: ["_feedSource"], equals: "stonkfun" } }
+    ]
+  }
+};
 
 export async function listUnboundedTokens(page: number, pageSize = 10, minVolume?: number, source?: string): Promise<UnboundedTokenListItem[]> {
-  const where = { ...launchpadWhere(source), ...(minVolume !== undefined ? { jumlah_volume: { gte: minVolume } } : {}), ...approvedSecurityFilter };
+  const where = { ...launchpadWhere(source), ...excludeStonkUnboundedSource, ...(minVolume !== undefined ? { jumlah_volume: { gte: minVolume } } : {}), ...approvedSecurityFilter };
   const tokens = await prisma.tokenUnboundedFilter.findMany({
     where,
     orderBy: { createdAt: "desc" },
@@ -328,7 +345,7 @@ export async function listUnboundedTokens(page: number, pageSize = 10, minVolume
 }
 
 export function hasNextUnboundedPage(page: number, pageSize = 10, minVolume?: number, source?: string): Promise<boolean> {
-  const where = { ...launchpadWhere(source), ...(minVolume !== undefined ? { jumlah_volume: { gte: minVolume } } : {}), ...approvedSecurityFilter };
+  const where = { ...launchpadWhere(source), ...excludeStonkUnboundedSource, ...(minVolume !== undefined ? { jumlah_volume: { gte: minVolume } } : {}), ...approvedSecurityFilter };
   return prisma.tokenUnboundedFilter.count({ where }).then((count) => count > page * pageSize);
 }
 
@@ -338,7 +355,7 @@ export async function listTopMentions(limit = 10, source?: string): Promise<Arra
   const sourceWhere = launchpadWhere(source);
   const [tokens, unboundedTokens] = await Promise.all([
     prisma.token.findMany({ where: { ...sourceWhere, ...approvedSecurityFilter, xMentionCount: { not: null } }, orderBy: { xMentionCount: "desc" }, take: limit }),
-    prisma.tokenUnboundedFilter.findMany({ where: { ...sourceWhere, ...approvedSecurityFilter, xMentionCount: { not: null } }, orderBy: { xMentionCount: "desc" }, take: limit })
+    prisma.tokenUnboundedFilter.findMany({ where: { ...sourceWhere, ...excludeStonkUnboundedSource, ...approvedSecurityFilter, xMentionCount: { not: null } }, orderBy: { xMentionCount: "desc" }, take: limit })
   ]);
   const mappedTokens: TokenListItem[] = tokens.map((token) => ({ ...token, launchpad: storedLaunchpad(token.chain, token.rawData), symbol: token.symbol ?? undefined, name: token.name ?? undefined, rugRatio: token.rugRatio ?? undefined, marketCap: token.marketCap ?? undefined, twitterUrl: token.twitterUrl ?? undefined, websiteUrl: token.websiteUrl ?? undefined }));
   const mappedUnbounded: UnboundedTokenListItem[] = unboundedTokens.map((token) => ({ ...token, launchpad: storedLaunchpad(token.chain, token.rawData), symbol: token.symbol ?? undefined, name: token.name ?? undefined, rugRatio: token.rugRatio ?? undefined, marketCap: token.marketCap ?? undefined, twitterUrl: token.twitterUrl ?? undefined, websiteUrl: token.websiteUrl ?? undefined }));

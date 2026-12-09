@@ -1,5 +1,5 @@
 import { config } from "./config.js";
-import type { UnboundedDiscoveredToken } from "./types.js";
+import type { DiscoveredToken } from "./types.js";
 
 type StonkTokenRecord = Record<string, unknown>;
 
@@ -14,14 +14,23 @@ function finiteNumber(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function normalizeToken(record: StonkTokenRecord): UnboundedDiscoveredToken | undefined {
+function normalizeToken(record: StonkTokenRecord): DiscoveredToken | undefined {
   const address = typeof record.mint === "string" && record.mint.trim() ? record.mint.trim() : undefined;
   const createdAt = typeof record.createdAt === "string" ? new Date(record.createdAt) : undefined;
+  const bondingAt = typeof record.graduatedAt === "string" ? new Date(record.graduatedAt) : undefined;
   const market = asRecord(record.market);
   const links = asRecord(record.links);
   const progress = finiteNumber(record.graduationProgress);
-  if (!address || !createdAt || Number.isNaN(createdAt.valueOf()) || progress === undefined || !market) return undefined;
-  if (record.status !== "new" && record.status !== "aboutToGraduate") return undefined;
+  if (
+    !address
+    || !createdAt
+    || Number.isNaN(createdAt.valueOf())
+    || !bondingAt
+    || Number.isNaN(bondingAt.valueOf())
+    || progress !== 1
+    || record.status !== "graduated"
+    || !market
+  ) return undefined;
 
   return {
     address,
@@ -29,7 +38,8 @@ function normalizeToken(record: StonkTokenRecord): UnboundedDiscoveredToken | un
     launchpad: "stonkfun",
     symbol: typeof record.symbol === "string" ? record.symbol : undefined,
     name: typeof record.name === "string" ? record.name : undefined,
-    progress,
+    bondingAt,
+    isOnCurve: true,
     websiteUrl: typeof links?.website === "string" ? links.website : undefined,
     volume24h: finiteNumber(market.volume24hUsd),
     marketCap: finiteNumber(market.marketCapUsd),
@@ -38,13 +48,13 @@ function normalizeToken(record: StonkTokenRecord): UnboundedDiscoveredToken | un
   };
 }
 
-export function normalizeStonkTokenForTest(record: StonkTokenRecord): UnboundedDiscoveredToken | undefined {
+export function normalizeStonkTokenForTest(record: StonkTokenRecord): DiscoveredToken | undefined {
   return normalizeToken(record);
 }
 
-export async function discoverStonkTokens(): Promise<UnboundedDiscoveredToken[]> {
+export async function discoverStonkTokens(): Promise<DiscoveredToken[]> {
   const url = new URL(`${config.STONK_API_BASE_URL.replace(/\/$/, "")}/tokens`);
-  url.search = new URLSearchParams({ sort: "newest", page: "1", pageSize: "100" }).toString();
+  url.search = new URLSearchParams({ sort: "newest", status: "graduated", page: "1", pageSize: "100" }).toString();
   const response = await fetch(url, {
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(10000)
@@ -58,5 +68,5 @@ export async function discoverStonkTokens(): Promise<UnboundedDiscoveredToken[]>
     .map(asRecord)
     .filter((record): record is StonkTokenRecord => record !== undefined)
     .map(normalizeToken)
-    .filter((token): token is UnboundedDiscoveredToken => token !== undefined);
+    .filter((token): token is DiscoveredToken => token !== undefined);
 }

@@ -8,26 +8,33 @@ process.env.TELEGRAM_BOT_TOKEN ??= "test-token";
 process.env.DATABASE_URL ??= "postgresql://user:pass@localhost:5432/test";
 process.env.WALLET_ENCRYPTION_KEY ??= "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 process.env.GMGN_REQUEST_DELAY_MS = "1000";
+process.env.GMGN_RATE_LIMIT_COOLDOWN_MS = "1000";
 const gmgnTestDirectory = await mkdtemp(join(tmpdir(), "gmgn-rate-limit-test-"));
 const gmgnTestLog = join(gmgnTestDirectory, "requests.log");
 const gmgnTestCommand = join(gmgnTestDirectory, "gmgn-cli");
 await writeFile(gmgnTestCommand, `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 appendFileSync(process.env.GMGN_TEST_REQUEST_LOG, \`\${Date.now()}|\${process.env.GMGN_API_KEY ?? ""}\\n\`);
+if (process.env.GMGN_TEST_FAIL_IP === "true" && process.env.GMGN_API_KEY === "trigger-ip-limit") {
+  console.error("[gmgn-cli] HTTP 429 IP rate limit exceeded");
+  process.exit(1);
+}
 console.log(JSON.stringify({ renounced_mint: true, renounced_freeze_account: true, top_10_holder_rate: 0.1, burn_status: "burn", blacklist: false }));
 `);
 await chmod(gmgnTestCommand, 0o755);
 process.env.GMGN_CLI_BIN = gmgnTestCommand;
 process.env.GMGN_TEST_REQUEST_LOG = gmgnTestLog;
 
-const { checkTokenSecurity, hasVolumeAtLeast, normalizeForTest, safeGmgnErrorMessage } = await import("../src/gmgn.ts");
+const { buildMarketTrenchesArgs, checkTokenSecurity, distributeLaunchpadLimit, hasVolumeAtLeast, isGmgnCoolingDown, normalizeForTest, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } = await import("../src/gmgn.ts");
 const { encryptGmgnApiKey, resolveGmgnApiKey } = await import("../src/gmgn-credentials.ts");
+const { config } = await import("../src/config.ts");
 const { evaluateTokenSecurity } = await import("../src/security.ts");
-const { normalizeStonkTokenForTest } = await import("../src/stonk.ts");
-const { addProfitMargin, balanceIncreasedSinceFailure, calculatePositionPnl, exceedsEntryPriceIncrease, fallsBelowEntryPriceDecrease, fullPositionSellAmount, minimumNetSellProceeds, newTokenAccountRentLamports, quoteExceedsBreakEven, remainingCostBasisAfterRealized, resolvePositionCostBasis } = await import("../src/trade-logic.ts");
+const { discoverStonkTokens, normalizeStonkTokenForTest } = await import("../src/stonk.ts");
+const { addProfitMargin, balanceIncreasedSinceFailure, canRetryAfterInsufficientBalanceFailure, calculatePositionPnl, exceedsEntryPriceIncrease, fallsBelowEntryPriceDecrease, fullPositionSellAmount, minimumNetSellProceeds, newTokenAccountRentLamports, quoteExceedsBreakEven, remainingCostBasisAfterRealized, resolvePositionCostBasis } = await import("../src/trade-logic.ts");
 const { exportPrivateKey, importSolanaPrivateKey } = await import("../src/wallet.ts");
 const { assertJupiterChainId, assertJupiterSwapDirection, buildJupiterOrderUrl, isJupiterNoLiquidityError, isJupiterSellProfitGuardError, JupiterSellProfitGuardError, normalizeJupiterQuoteAmounts, SOLANA_CHAIN_ID, SOL_MINT } = await import("../src/jupiter.ts");
 const { assertRobinhoodAdapterChain, ROBINHOOD_CHAIN_ID, ROBINHOOD_UNIVERSAL_ROUTER_2_1_1 } = await import("../src/evm-adapter/robinhood.ts");
+const { tokenUrl } = await import("../src/repository.ts");
 
 test.after(async () => {
   await rm(gmgnTestDirectory, { recursive: true, force: true });
@@ -55,8 +62,15 @@ test("GMGN requests use the supplied user's API key and encrypt it at rest", asy
   const encrypted = encryptGmgnApiKey("user-key-private");
   assert.notEqual(encrypted, "user-key-private");
   assert.equal(resolveGmgnApiKey(encrypted), "user-key-private");
-  assert.equal(resolveGmgnApiKey(), process.env.GMGN_API_KEY || undefined);
+  assert.equal(resolveGmgnApiKey(), config.GMGN_API_KEY || undefined);
   assert.equal(safeGmgnErrorMessage(new Error("request failed with user-key-private"), "user-key-private"), "request failed with [redacted]");
+});
+
+test("GMGN IP-level rate limits pause requests for all credentials", async () => {
+  process.env.GMGN_TEST_FAIL_IP = "true";
+  await checkTokenSecurity("sol", "ip-rate-limit-test", true, "trigger-ip-limit");
+  delete process.env.GMGN_TEST_FAIL_IP;
+  assert.equal(isGmgnCoolingDown("a-different-users-key"), true);
 });
 
 // Contract-level guard: incomplete GMGN records must not become database rows.
@@ -68,6 +82,56 @@ test("minimum volume thresholds must respect env-configured values", () => {
   assert.equal(hasVolumeAtLeast({ volume_24h: 14352 }, 20000), false);
   assert.equal(hasVolumeAtLeast({ volume_24h: 20000 }, 20000), true);
   assert.equal(hasVolumeAtLeast({ volume_24h: 50000 }, 50000), true);
+});
+
+test("GMGN trenches args support optional platform filtering and descending-volume ordering", () => {
+  const completedArgs = buildMarketTrenchesArgs("sol", ["completed"], 80, 0.2);
+  const platformArgs = buildMarketTrenchesArgs("sol", ["completed"], 40, 0.2, [], "Pump.fun");
+  const unboundedArgs = buildMarketTrenchesArgs("sol", ["new_creation", "near_completion"], 80, 0.2, [
+    "--max-rug-ratio", "0.3",
+    "--min-volume-24h", "50000"
+  ]);
+  assert.equal(completedArgs.includes("--launchpad-platform"), false);
+  assert.equal(unboundedArgs.includes("--launchpad-platform"), false);
+  assert.ok(platformArgs.includes("--launchpad-platform"));
+  assert.ok(platformArgs.includes("Pump.fun"));
+  assert.ok(platformArgs.includes("--sort-by"));
+  assert.ok(platformArgs.includes("volume_24h"));
+  assert.ok(platformArgs.includes("--direction"));
+  assert.ok(platformArgs.includes("desc"));
+  assert.ok(completedArgs.includes("sol"));
+  assert.ok(unboundedArgs.includes("near_completion"));
+});
+
+test("launchpad quotas divide each stage limit evenly and prioritize earlier allowlist entries", () => {
+  assert.deepEqual([...distributeLaunchpadLimit(80, ["Pump.fun", "StonkFun"])], [["Pump.fun", 40], ["StonkFun", 40]]);
+  assert.deepEqual([...distributeLaunchpadLimit(80, ["Pump.fun", "StonkFun", "letsbonk"])], [["Pump.fun", 27], ["StonkFun", 27], ["letsbonk", 26]]);
+  assert.deepEqual([...distributeLaunchpadLimit(2, ["Pump.fun", "StonkFun", "letsbonk"])], [["Pump.fun", 1], ["StonkFun", 1], ["letsbonk", 0]]);
+  assert.deepEqual([...distributeLaunchpadLimit(80, [])], []);
+});
+
+test("volume sorting is descending and stable for records without a reported volume", () => {
+  const items = [{ id: "missing" }, { id: "low", volume24h: 2 }, { id: "high", volume24h: 9 }, { id: "missing-again" }];
+  assert.deepEqual(sortTokensByVolumeDescending(items).map((item) => item.id), ["high", "low", "missing", "missing-again"]);
+});
+
+test("grouped candidates are globally prioritized by volume without changing equal-volume order", () => {
+  const sorted = sortGroupedTokensByVolume([
+    { group: "first", tokens: [{ id: "first-low", volume24h: 2 }, { id: "first-high", volume24h: 9 }] },
+    { group: "second", tokens: [{ id: "second-mid", volume24h: 5 }, { id: "second-high", volume24h: 9 }] }
+  ]);
+  assert.deepEqual(sorted.map(({ group, token }) => `${group}:${token.id}`), [
+    "first:first-high",
+    "second:second-high",
+    "second:second-mid",
+    "first:first-low"
+  ]);
+});
+
+test("Solana token links do not assume an unknown GMGN launchpad is Pump.fun", () => {
+  assert.equal(tokenUrl("sol", "mint-address"), "https://solscan.io/token/mint-address");
+  assert.equal(tokenUrl("sol", "mint-address", "pumpfun"), "https://pump.fun/coin/mint-address");
+  assert.equal(tokenUrl("sol", "mint-address", "stonkfun"), "https://stonkfun.xyz/token/mint-address");
 });
 
 const safeSolSecurity = {
@@ -131,38 +195,69 @@ test("token security fails closed when critical fields are missing", () => {
   assert.match(result.reasons.join(" "), /freeze authority is active or unknown/);
 });
 
-test("Stonk token records map documented mint, graduation, market, and links fields", () => {
+test("Stonk completed tokens map graduation time and market fields", () => {
   const token = normalizeStonkTokenForTest({
     mint: "AA9XjxzEdxQz63MaaDLLsHWgnaFrqKi5aicB9AEy3xdR",
     name: "Stonk sample",
     symbol: "STK",
-    graduationProgress: 0.25,
-    status: "new",
+    graduationProgress: 1,
+    status: "graduated",
     createdAt: "2026-11-28T07:11:54.324Z",
+    graduatedAt: "2026-11-28T07:15:54.324Z",
     links: { website: "https://example.com" },
     market: { marketCapUsd: 12000, volume24hUsd: 5000 }
   });
   assert.equal(token?.chain, "sol");
   assert.equal(token?.launchpad, "stonkfun");
   assert.equal((token?.rawData as { _feedSource?: string })._feedSource, "stonkfun");
-  assert.equal(token?.progress, 0.25);
+  assert.equal(token?.isOnCurve, true);
+  assert.equal(token?.bondingAt.toISOString(), "2026-11-28T07:15:54.324Z");
   assert.equal(token?.marketCap, 12000);
   assert.equal(token?.volume24h, 5000);
   assert.equal(token?.websiteUrl, "https://example.com");
 });
 
-test("Stonk token normalization rejects records missing required market metadata", () => {
-  assert.equal(normalizeStonkTokenForTest({ mint: "mint", createdAt: new Date().toISOString() }), undefined);
-});
-
-test("Stonk graduated tokens do not enter the unbounded feed", () => {
-  assert.equal(normalizeStonkTokenForTest({
+test("Stonk normalization rejects ungraduated, incomplete, and missing-market records", () => {
+  const completedToken = {
     mint: "mint",
     createdAt: new Date().toISOString(),
+    graduatedAt: new Date().toISOString(),
     graduationProgress: 1,
     status: "graduated",
     market: {}
-  }), undefined);
+  };
+  assert.equal(normalizeStonkTokenForTest({ ...completedToken, status: "new" }), undefined);
+  assert.equal(normalizeStonkTokenForTest({ ...completedToken, graduationProgress: 0.99 }), undefined);
+  assert.equal(normalizeStonkTokenForTest({ mint: "mint", createdAt: new Date().toISOString() }), undefined);
+  assert.equal(normalizeStonkTokenForTest({ ...completedToken, graduatedAt: undefined }), undefined);
+  assert.equal(normalizeStonkTokenForTest({ ...completedToken, market: undefined }), undefined);
+});
+
+test("Stonk discovery asks the public API for graduated tokens", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestUrl = "";
+  globalThis.fetch = async (input: string | URL | Request) => {
+    requestUrl = input instanceof Request ? input.url : String(input);
+    return new Response(JSON.stringify({
+      data: {
+        tokens: [{
+          mint: "graduated-mint",
+          status: "graduated",
+          graduationProgress: 1,
+          createdAt: "2026-11-28T07:11:54.324Z",
+          graduatedAt: "2026-11-28T07:15:54.324Z",
+          market: { marketCapUsd: 12000, volume24hUsd: 5000 }
+        }]
+      }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const tokens = await discoverStonkTokens();
+    assert.equal(new URL(requestUrl).searchParams.get("status"), "graduated");
+    assert.deepEqual(tokens.map((token) => token.address), ["graduated-mint"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("profit exit accepts any positive quote above remaining cost basis", () => {
@@ -231,6 +326,13 @@ test("low SOL-balance auto-trade retry requires a wallet balance increase", () =
   assert.equal(balanceIncreasedSinceFailure(0.0025, 0.0025), false);
   assert.equal(balanceIncreasedSinceFailure(0.0025, 0.0024), false);
   assert.equal(balanceIncreasedSinceFailure(0.0025, 0.0035), true);
+});
+
+test("insufficient-SOL retry resumes when the position is reduced to an affordable amount", () => {
+  assert.equal(canRetryAfterInsufficientBalanceFailure(0.051621536, 2.5, 0.051621536, 0.025), true);
+  assert.equal(canRetryAfterInsufficientBalanceFailure(0.051621536, 2.5, 0.02, 0.025), false);
+  assert.equal(canRetryAfterInsufficientBalanceFailure(0.051621536, 0.025, 0.051621537, 0.025), true);
+  assert.equal(canRetryAfterInsufficientBalanceFailure(0.051621536, 0.025, 0.051621536, 0.025), false);
 });
 
 test("automatic take-profit sells the full remaining position and rejects an empty amount", () => {

@@ -13,12 +13,19 @@ const schema = z.object({
   POLL_INTERVAL_SECONDS: z.coerce.number().int().min(5).default(5),
   GMGN_CLI_BIN: z.string().default("gmgn-cli"),
   STONK_API_BASE_URL: z.string().url().default("https://stonkfun.xyz/api/public/v1"),
+  SOLANA_FEED_LAUNCHPADS: z.preprocess(
+    (value) => value === undefined
+      ? ["Pump.fun", "StonkFun"]
+      : typeof value === "string"
+        ? value.split(",").map((platform) => platform.trim()).filter(Boolean)
+        : value,
+    z.array(z.string().min(1)).min(1)
+  ),
   GMGN_API_KEY: z.string().optional(),
   GMGN_REQUEST_DELAY_MS: z.coerce.number().int().min(1000).default(10_000),
   GMGN_RATE_LIMIT_COOLDOWN_MS: z.coerce.number().int().min(1000).default(5 * 60 * 1000),
   GMGN_CHAIN: z.string().default("sol"),
   ROBINHOOD_GMGN_CHAIN: z.string().default("robinhood"),
-  GMGN_LAUNCHPAD: z.string().default("Pump.fun"),
   GMGN_COMPLETED_TYPES: z.string().default("completed"),
   GMGN_COMPLETED_LIMIT: z.coerce.number().int().positive().default(80),
   GMGN_COMPLETED_MAX_BUNDLER_RATE: z.coerce.number().min(0).max(1).default(0.2),

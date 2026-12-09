@@ -20,6 +20,9 @@ const feed = {
   completedMaxMarketCap: 0,
   completedMinVolume24h: 0,
   completedMinHolderCount: 0,
+  antiRugEnabled: false,
+  antiRugMaxTop10HolderPercent: 20,
+  antiRugMinLiquidityLockPercent: 100,
   unboundedTypes: "near_completion",
   unboundedMaxBundlerRate: 0.2,
   unboundedMaxRugRatio: 0.3,
@@ -78,9 +81,9 @@ test("completed candidates pass only their per-user category, age, mention, and 
   const diagnostics = getFeedFilterDiagnostics({ ...feed, completedMinHolderCount: 121 }, token, "completed", now);
   assert.equal(diagnostics.find((item) => item.name === "Minimum holders")?.status, "fail");
   assert.equal(diagnostics.find((item) => item.name === "Candidate limit")?.status, "info");
-  const wrongSource = getFeedFilterDiagnostics({ ...feed, chain: "STONK" }, token, "completed", now);
-  assert.equal(wrongSource.find((item) => item.name === "Feed source")?.status, "fail");
-  assert.equal(wrongSource.find((item) => item.name === "Minimum token age")?.status, "not-evaluated");
+  const legacyStonkConfig = getFeedFilterDiagnostics({ ...feed, chain: "STONK" }, token, "completed", now);
+  assert.equal(legacyStonkConfig.find((item) => item.name === "Feed source")?.status, "pass");
+  assert.equal(legacyStonkConfig.find((item) => item.name === "Minimum token age")?.status, "pass");
   assert.equal(passesFeedFilters({ ...feed, completedMinHolderCount: 1 }, { ...token, rawData: { _gmgnCategories: ["completed"] } }, "completed"), false);
   const thirtyMinutesOld = new Date(Date.now() - 30 * 60 * 1000);
   assert.equal(passesFeedFilters({ ...feed, completedMinTokenAgeHours: 0.5 }, { ...token, tokenCreatedAt: thirtyMinutesOld, bondingAt: now }, "completed"), true);
@@ -135,17 +138,42 @@ test("unbounded candidates pass only their per-user category and risk/volume fil
   assert.equal(diagnostics.some((item) => item.name === "Minimum bonding progress"), true);
 });
 
-test("Stonk candidates respect the matching configured minimum token age", () => {
+test("Stonk graduated candidates use the same per-user Completed filters as other Solana launchpads", () => {
   const candidate = {
-    chain: "stonk",
+    chain: "sol",
     launchpad: "stonkfun",
     tokenCreatedAt: new Date(Date.now() - 30 * 60 * 1000),
-    progress: 0.6,
+    xMentionCount: 2,
+    volume24h: 50_000,
+    marketCap: 20_000,
+    rawData: { holder_count: 100 }
+  };
+  const completedCandidate = {
+    ...candidate,
+    bondingAt: new Date(),
+    rawData: { _gmgnCategories: ["completed"], holder_count: 100 }
+  };
+  assert.equal(passesFeedFilters({ ...feed, completedMinVolume24h: 50_000 }, completedCandidate, "completed"), true);
+  assert.equal(passesFeedFilters({ ...feed, completedMinVolume24h: 50_001 }, completedCandidate, "completed"), false);
+  assert.equal(passesFeedFilters({ ...feed, completedMinTokenAgeHours: 0.75 }, completedCandidate, "completed"), false);
+  assert.equal(passesFeedFilters({ ...feed, completedMinHolderCount: 101 }, completedCandidate, "completed"), false);
+  assert.equal(passesFeedFilters({ ...feed, completedMinXMentions: 3 }, completedCandidate, "completed"), false);
+  assert.equal(passesFeedFilters({ ...feed, completedMinMarketCap: 20_001 }, completedCandidate, "completed"), false);
+});
+
+test("Anti-Rug is informational in feeds and is not part of feed inclusion filters", () => {
+  const token = {
+    chain: "sol",
+    tokenCreatedAt: now,
+    bondingAt: now,
+    xMentionCount: 1,
     rawData: {}
   };
-  assert.equal(passesFeedFilters({ ...feed, chain: "STONK", unboundedMinTokenAgeHours: 0.5 }, candidate, "unbounded"), true);
-  assert.equal(passesFeedFilters({ ...feed, chain: "STONK", unboundedMinTokenAgeHours: 0.75 }, candidate, "unbounded"), false);
-  assert.equal(passesFeedFilters({ ...feed, chain: "STONK", unboundedMinHolderCount: 1 }, candidate, "unbounded"), false);
-  assert.equal(passesFeedFilters({ ...feed, chain: "STONK", unboundedMinBondingCurveProgressPercent: 60 }, candidate, "unbounded"), true);
-  assert.equal(passesFeedFilters({ ...feed, chain: "STONK", unboundedMinBondingCurveProgressPercent: 61 }, candidate, "unbounded"), false);
+  const enabled = { ...feed, antiRugEnabled: true, unboundedMinVolume24h: 0 };
+  assert.equal(getFeedFilterRejections(enabled, token, "completed").length, 0);
+  assert.equal(getFeedFilterDiagnostics(enabled, token, "completed", now).find((item) => item.name === "Anti-Rug")?.status, "info");
+  assert.equal(getFeedFilterRejections(feed, token, "completed").length, 0);
+  assert.equal(getFeedFilterRejections(enabled, { ...token, progress: 0.5 }, "unbounded").includes("anti-rug"), false);
+  const stonkCandidate = { ...token, chain: "sol", launchpad: "stonkfun", progress: 0.5 };
+  assert.equal(getFeedFilterRejections(enabled, stonkCandidate, "unbounded").length, 0);
 });

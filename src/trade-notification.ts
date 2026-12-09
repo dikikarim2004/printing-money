@@ -1,6 +1,6 @@
 import type { JupiterSwapDiagnostic } from "./jupiter.js";
 
-export type AutoTradeNotificationStatus = "SUCCESS" | "FAILED" | "DRY_RUN" | "POST_EXECUTION_ERROR";
+export type AutoTradeNotificationStatus = "SUCCESS" | "FAILED" | "BLOCKED" | "DRY_RUN" | "POST_EXECUTION_ERROR";
 
 export type AutoTradeNotification = {
   operation: "BUY" | "SELL";
@@ -22,6 +22,7 @@ export function formatAutoTradeNotification(notification: AutoTradeNotification)
   const statusText = {
     SUCCESS: "transaction confirmed",
     FAILED: "trade failed or was not confirmed",
+    BLOCKED: "blocked before transaction; no swap was sent",
     DRY_RUN: "dry run only; no live transaction sent",
     POST_EXECUTION_ERROR: "transaction was confirmed, but post-trade processing failed"
   }[status];

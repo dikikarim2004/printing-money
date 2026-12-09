@@ -1,8 +1,12 @@
 import { config } from "./config.js";
 import { decryptSecret, encryptPrivateKey } from "./wallet.js";
 
-export function encryptGmgnApiKey(apiKey: string): string {
+export function encryptApiKey(apiKey: string): string {
   return encryptPrivateKey(apiKey);
+}
+
+export function encryptGmgnApiKey(apiKey: string): string {
+  return encryptApiKey(apiKey);
 }
 
 export function resolveGmgnApiKey(encryptedApiKey?: string | null): string | undefined {

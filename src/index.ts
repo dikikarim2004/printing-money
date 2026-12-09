@@ -1,18 +1,29 @@
 import { config } from "./config.js";
-import { checkTokenSecurity, discoverBondingCurveTokens, discoverUnboundedTokens, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage } from "./gmgn.js";
+import { checkTokenSecurity, discoverBondingCurveTokens, discoverUnboundedTokens, distributeLaunchpadLimit, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } from "./gmgn.js";
 import { enrichSocial } from "./enrichment.js";
-import { ensureAllUserChainWallets, getUserFeedConfig, prisma, tokenUrl, getUnboundedVolumes, listUserFeedConfigs, saveToken, saveUnboundedToken, updateStoredTokenSecurity } from "./repository.js";
-import { bot, notifyNewToken, notifyNewUnboundedToken, setLatestScreeningStatus } from "./telegram.js";
+import { ensureAllUserChainWallets, getUserFeedConfig, prisma, tokenUrl, getUnboundedVolumes, listUserFeedConfigs, saveToken, saveUnboundedToken, updateStoredAthMarketCap, updateStoredTokenSecurity } from "./repository.js";
+import { bot, notifyNewToken, notifyNewUnboundedToken, setLatestScreeningProgress, setLatestScreeningReport, setLatestScreeningStatus } from "./telegram.js";
 import { handleTokenForAutoTrade, startAutoTradeWorker } from "./autotrade.js";
 import { discoverStonkTokens } from "./stonk.js";
 import { attachSecurityResult } from "./security.js";
 import { resolveGmgnApiKey } from "./gmgn-credentials.js";
+import { getFeedFilterRejections } from "./feed-filters.js";
 import type { GmgnRuntimeOptions } from "./gmgn.js";
 import type { DiscoveredToken, UnboundedDiscoveredToken } from "./types.js";
+import type { FeedStage } from "./feed-filters.js";
+import type { ScreeningStatusEntry, ScreeningStatusProgress } from "./screening-status.js";
 
 let polling = false;
 type FeedConfigRow = Awaited<ReturnType<typeof listUserFeedConfigs>>[number];
 type GmgnCredentialGroup = { apiKey?: string; feeds: FeedConfigRow[]; userIds: number[] };
+
+let feedNotificationQueue: Promise<void> = Promise.resolve();
+
+function queueFeedNotification(label: string, notify: () => Promise<void>): void {
+  feedNotificationQueue = feedNotificationQueue
+    .then(notify)
+    .catch((error) => console.error(`${label} failed:`, error));
+}
 
 function createCredentialGroups(feeds: FeedConfigRow[], allowedChains: readonly string[]): GmgnCredentialGroup[] {
   const groups = new Map<string, GmgnCredentialGroup>();
@@ -54,184 +65,334 @@ function runtimeOptions(group: GmgnCredentialGroup): GmgnRuntimeOptions {
   };
 }
 
-function setGmgnCooldownStatus(): void {
-  setLatestScreeningStatus("Some GMGN API keys are in rate-limit cooldown; feeds using other keys continue.");
+function configuredLaunchpads(): string[] {
+  const seen = new Set<string>();
+  return config.SOLANA_FEED_LAUNCHPADS.filter((launchpad) => {
+    const key = launchpad.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function isStonkLaunchpad(launchpad: string): boolean {
+  return launchpad.toLowerCase() === "stonkfun";
 }
 
 async function scan(): Promise<void> {
   if (polling) return;
   polling = true;
   try {
-    const feedConfigs = await listUserFeedConfigs();
-    const gmgnGroups = createCredentialGroups(feedConfigs, ["SOLANA"]);
+    let feedConfigs: FeedConfigRow[] = [];
+    const screeningStatusEntries = new Map<string, ScreeningStatusEntry>();
+    let progress: ScreeningStatusProgress = {
+      startedAt: new Date(),
+      updatedAt: new Date(),
+      phase: "loading-config",
+      completedProcessed: 0,
+      unboundedProcessed: 0,
+      entries: []
+    };
+    const publishProgress = (updates: Partial<ScreeningStatusProgress> = {}): void => {
+      progress = {
+        ...progress,
+        ...updates,
+        updatedAt: new Date(),
+        entries: [...screeningStatusEntries.values()]
+      };
+      setLatestScreeningProgress(progress);
+    };
+    publishProgress();
+    const recordScreening = (
+      stage: FeedStage,
+      token: DiscoveredToken | UnboundedDiscoveredToken,
+      outcome: ScreeningStatusEntry["outcome"],
+      details: readonly string[] = [],
+      extra: Partial<ScreeningStatusEntry> = {}
+    ): void => {
+      const entryWithoutFilterResults: ScreeningStatusEntry = {
+        address: token.address,
+        chain: token.chain,
+        launchpad: token.launchpad,
+        name: token.name,
+        symbol: token.symbol,
+        tokenCreatedAt: token.tokenCreatedAt,
+        rawData: token.rawData,
+        ...("bondingAt" in token ? { bondingAt: token.bondingAt } : {}),
+        ...("progress" in token ? { progress: token.progress } : {}),
+        volume24h: token.volume24h,
+        marketCap: token.marketCap,
+        rugRatio: token.rugRatio,
+        stage,
+        outcome,
+        details,
+        ...extra
+      };
+      const entry: ScreeningStatusEntry = {
+        ...entryWithoutFilterResults,
+        filterResultsByUser: Object.fromEntries(feedConfigs.map((feed) => [
+          String(feed.telegramId),
+          getFeedFilterRejections(feed, entryWithoutFilterResults, stage)
+        ]))
+      };
+      const key = `${stage}:${token.chain ?? config.GMGN_CHAIN}:${token.address}`;
+      screeningStatusEntries.delete(key);
+      screeningStatusEntries.set(key, entry);
+    };
+    feedConfigs = await listUserFeedConfigs();
+    const gmgnGroups = createCredentialGroups(feedConfigs, ["SOLANA", "STONK", "ROBINHOOD"]);
+    const unboundedFeedRecipients = [...new Set(gmgnGroups.flatMap((group) => group.userIds))];
+    const launchpads = configuredLaunchpads();
+    const gmgnLaunchpads = launchpads.filter((launchpad) => !isStonkLaunchpad(launchpad));
     if (!gmgnGroups.length && !feedConfigs.length) gmgnGroups.push({ apiKey: config.GMGN_API_KEY, feeds: [], userIds: [] });
     const completedResults: Array<{ group: GmgnCredentialGroup; tokens: Array<DiscoveredToken & { chain: string }> }> = [];
     let cooldownDetected = false;
+    publishProgress({ phase: "discovering-completed" });
     for (const group of gmgnGroups) {
       if (isGmgnCoolingDown(group.apiKey)) {
         cooldownDetected = true;
         continue;
       }
       const options = runtimeOptions(group);
-      try {
-        const result = await discoverBondingCurveTokens(options);
-        completedResults.push({ group, tokens: result.tokens.map((token) => ({ ...token, chain: options.chain ?? config.GMGN_CHAIN })) });
-        console.log(`GMGN completed screening | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | candidates=${result.tokens.length}`);
-      } catch (error) {
-        console.error(`GMGN completed screening failed | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)}: ${safeGmgnErrorMessage(error, group.apiKey)}`);
-        if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+      const totalLimit = Math.min(80, options.completedLimit ?? config.GMGN_COMPLETED_LIMIT);
+      const launchpadLimits = distributeLaunchpadLimit(totalLimit, launchpads);
+      const groupTokens = new Map<string, DiscoveredToken & { chain: string }>();
+      for (const launchpad of gmgnLaunchpads) {
+        const limit = launchpadLimits.get(launchpad) ?? 0;
+        if (!limit || isGmgnCoolingDown(group.apiKey)) {
+          if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+          continue;
+        }
+        try {
+          const result = await discoverBondingCurveTokens({
+            ...options,
+            launchpadPlatform: launchpad,
+            completedLimit: limit,
+            completedResultLimit: limit
+          });
+          for (const token of result.tokens) groupTokens.set(token.address, { ...token, chain: options.chain ?? config.GMGN_CHAIN });
+          console.log(`GMGN completed screening | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | launchpad=${launchpad} | candidates=${result.tokens.length}/${limit}`);
+        } catch (error) {
+          console.error(`GMGN completed screening failed | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | launchpad=${launchpad}: ${safeGmgnErrorMessage(error, group.apiKey)}`);
+          if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+        }
+      }
+      if (groupTokens.size) completedResults.push({ group, tokens: sortTokensByVolumeDescending([...groupTokens.values()]) });
+    }
+    const completedStonkLaunchpad = launchpads.find(isStonkLaunchpad);
+    if (completedStonkLaunchpad && gmgnGroups.length) {
+      const stonkLimits = new Map(gmgnGroups.map((group) => [
+        group,
+        distributeLaunchpadLimit(
+          Math.min(80, runtimeOptions(group).completedLimit ?? config.GMGN_COMPLETED_LIMIT),
+          launchpads
+        ).get(completedStonkLaunchpad) ?? 0
+      ]));
+      const maxStonkLimit = Math.max(...stonkLimits.values());
+      if (maxStonkLimit > 0) {
+        try {
+          const candidates = sortTokensByVolumeDescending(await discoverStonkTokens()).slice(0, maxStonkLimit);
+          for (const group of gmgnGroups) {
+            const groupLimit = stonkLimits.get(group) ?? 0;
+            if (!groupLimit) continue;
+            const target = completedResults.find((result) => result.group === group);
+            const groupTokens = new Map((target?.tokens ?? []).map((token) => [token.address, token]));
+            for (const token of candidates.slice(0, groupLimit)) groupTokens.set(token.address, { ...token, chain: config.GMGN_CHAIN });
+            const tokens = sortTokensByVolumeDescending([...groupTokens.values()]);
+            if (target) target.tokens = tokens;
+            else if (tokens.length) completedResults.push({ group, tokens });
+            console.log(`Stonk completed screening | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | candidates=${Math.min(candidates.length, groupLimit)}/${groupLimit}`);
+          }
+        } catch (error) {
+          console.error("Stonk completed feed failed:", error);
+        }
       }
     }
     const uniqueCompletedTokens = new Map<string, DiscoveredToken & { chain: string }>();
     for (const result of completedResults) for (const token of result.tokens) uniqueCompletedTokens.set(`${token.chain}:${token.address}`, token);
-    const status = `Screening complete | ${new Date().toISOString()} | ${uniqueCompletedTokens.size} GMGN-verified bonding-curve token(s)`;
-    setLatestScreeningStatus(status);
-    console.log(status);
     const preCompletionVolumes = await getUnboundedVolumes([...uniqueCompletedTokens.values()].map((token) => ({ address: token.address, chain: token.chain })));
+    const completedCandidates = sortGroupedTokensByVolume(completedResults);
+    publishProgress({
+      phase: "processing-completed",
+      completedTotal: completedCandidates.length
+    });
     let completedNewCount = 0;
     let completedKnownCount = 0;
     const newlyCompletedTokens = new Set<string>();
-    for (const { group, tokens } of completedResults) {
-      for (const token of tokens) {
-        try {
-          const tokenChain = token.chain;
-          const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
-          if (isGmgnCoolingDown(group.apiKey)) {
-            cooldownDetected = true;
-            break;
-          }
-          if (!security.safe) {
-            await updateStoredTokenSecurity(token.address, tokenChain, security, "completed");
-            console.warn(`Token rejected by CA security | chain=${tokenChain} | address=${token.address} | ${security.reasons.join("; ")}`);
-            continue;
-          }
-          const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
-          const social = await enrichSocial(securedToken);
-          const preCompletionVolume = preCompletionVolumes.get(`${tokenChain}:${token.address}`);
-          const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
-          const { isNew } = await saveToken(securedToken, social, preCompletionVolume, athMarketCap);
-          const tokenKey = `${tokenChain}:${token.address}`;
-          if (isNew) newlyCompletedTokens.add(tokenKey);
-          if (isNew) completedNewCount++;
-          else completedKnownCount++;
-          if (newlyCompletedTokens.has(tokenKey)) {
-            const recipientIds = group.userIds.length ? group.userIds : undefined;
-            await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null }, "completed", recipientIds);
-            await notifyNewToken({ ...securedToken, pumpUrl: tokenUrl(tokenChain, token.address), xMentionCount: social.xMentionCount ?? null, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null, athMarketCap: athMarketCap ?? null }, recipientIds);
-          }
-          console.log(`Bonding curve detected by GMGN | ${token.symbol ?? token.name ?? "Unknown token"} | ${token.address} | ${token.bondingAt.toISOString()} | is_on_curve=${String(token.isOnCurve)}`);
-        } catch (error) {
-          console.error(`Could not save ${token.address}:`, error);
+    for (const { group, token } of completedCandidates) {
+      try {
+        const tokenChain = token.chain;
+        if (isGmgnCoolingDown(group.apiKey)) {
+          cooldownDetected = true;
+          recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan dilewati karena GMGN cooldown"]);
+          continue;
         }
+        const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
+        if (isGmgnCoolingDown(group.apiKey)) {
+          cooldownDetected = true;
+          recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
+          continue;
+        }
+        if (!security.safe) {
+          recordScreening("completed", token, "security-rejected", security.reasons);
+          await updateStoredTokenSecurity(token.address, tokenChain, security, "completed");
+          console.warn(`Token rejected by CA security | chain=${tokenChain} | address=${token.address} | ${security.reasons.join("; ")}`);
+          continue;
+        }
+        const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
+        const social = await enrichSocial(securedToken);
+        const preCompletionVolume = preCompletionVolumes.get(`${tokenChain}:${token.address}`);
+        const { isNew } = await saveToken(securedToken, social, preCompletionVolume);
+        recordScreening("completed", token, "passed-screening", [], {
+          xMentionCount: social.xMentionCount ?? null,
+          jumlah_volume: preCompletionVolume ?? token.volume24h ?? null
+        });
+        const tokenKey = `${tokenChain}:${token.address}`;
+        if (isNew) newlyCompletedTokens.add(tokenKey);
+        if (isNew) completedNewCount++;
+        else completedKnownCount++;
+        const shouldDispatch = newlyCompletedTokens.has(tokenKey);
+        const recipientIds = group.userIds.length ? group.userIds : undefined;
+        if (shouldDispatch) {
+          await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null }, "completed", recipientIds);
+        }
+        const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
+        if (athMarketCap !== undefined) {
+          try {
+            await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "completed");
+          } catch (error) {
+            console.error(`Could not update completed token ATH for ${token.address}:`, error);
+          }
+        }
+        if (shouldDispatch) {
+          queueFeedNotification(`Completed feed notification for ${token.address}`, () =>
+            notifyNewToken({ ...securedToken, pumpUrl: tokenUrl(tokenChain, token.address, token.launchpad), xMentionCount: social.xMentionCount ?? null, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null, athMarketCap: athMarketCap ?? null }, recipientIds)
+          );
+        }
+        console.log(`Completed token detected | source=${token.launchpad ?? "unknown"} | ${token.symbol ?? token.name ?? "Unknown token"} | ${token.address} | ${token.bondingAt.toISOString()}`);
+      } catch (error) {
+        recordScreening("completed", token, "incomplete", ["Gagal menyelesaikan pemeriksaan token"]);
+        console.error(`Could not save ${token.address}:`, error);
+      } finally {
+        progress.completedProcessed++;
+        publishProgress();
       }
     }
     console.log(`GMGN completed persistence | newly-discovered=${completedNewCount} | already-known=${completedKnownCount}`);
     console.log(`Scan complete: ${uniqueCompletedTokens.size} verified bonding-curve token(s)`);
 
     const unboundedResults: Array<{ group: GmgnCredentialGroup; tokens: Array<UnboundedDiscoveredToken & { chain: string }> }> = [];
+    publishProgress({ phase: "discovering-unbounded" });
     for (const group of gmgnGroups) {
       if (isGmgnCoolingDown(group.apiKey)) {
         cooldownDetected = true;
         continue;
       }
       const options = runtimeOptions(group);
-      try {
-        const result = await discoverUnboundedTokens(options);
-        unboundedResults.push({ group, tokens: result.tokens.map((token) => ({ ...token, chain: options.chain ?? config.GMGN_CHAIN })) });
-        console.log(`GMGN unbounded screening | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | candidates=${result.tokens.length}`);
-      } catch (error) {
-        console.error(`GMGN unbounded screening failed | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)}: ${safeGmgnErrorMessage(error, group.apiKey)}`);
-        if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+      const totalLimit = Math.min(80, options.unboundedLimit ?? config.GMGN_UNBOUNDED_LIMIT);
+      const launchpadLimits = distributeLaunchpadLimit(totalLimit, gmgnLaunchpads);
+      const groupTokens = new Map<string, UnboundedDiscoveredToken & { chain: string }>();
+      for (const launchpad of gmgnLaunchpads) {
+        const limit = launchpadLimits.get(launchpad) ?? 0;
+        if (!limit || isGmgnCoolingDown(group.apiKey)) {
+          if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+          continue;
+        }
+        try {
+          const result = await discoverUnboundedTokens({
+            ...options,
+            launchpadPlatform: launchpad,
+            unboundedLimit: limit,
+            unboundedResultLimit: limit
+          });
+          for (const token of result.tokens) groupTokens.set(token.address, { ...token, chain: options.chain ?? config.GMGN_CHAIN });
+          console.log(`GMGN unbounded screening | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | launchpad=${launchpad} | candidates=${result.tokens.length}/${limit}`);
+        } catch (error) {
+          console.error(`GMGN unbounded screening failed | credential=${gmgnCredentialScope(group.apiKey).slice(0, 12)} | launchpad=${launchpad}: ${safeGmgnErrorMessage(error, group.apiKey)}`);
+          if (isGmgnCoolingDown(group.apiKey)) cooldownDetected = true;
+        }
       }
+      if (groupTokens.size) unboundedResults.push({ group, tokens: sortTokensByVolumeDescending([...groupTokens.values()]) });
     }
     const uniqueUnboundedTokens = new Map<string, UnboundedDiscoveredToken & { chain: string }>();
     for (const result of unboundedResults) for (const token of result.tokens) uniqueUnboundedTokens.set(`${token.chain}:${token.address}`, token);
+    const unboundedCandidates = sortGroupedTokensByVolume(unboundedResults);
+    publishProgress({
+      phase: "processing-unbounded",
+      unboundedTotal: unboundedCandidates.length
+    });
     let unboundedNewCount = 0;
     let unboundedKnownCount = 0;
-    const newlyUnboundedTokens = new Set<string>();
-    for (const { group, tokens } of unboundedResults) {
-      for (const token of tokens) {
-        try {
-          const tokenChain = token.chain;
-          const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
-          if (isGmgnCoolingDown(group.apiKey)) {
-            cooldownDetected = true;
-            break;
-          }
-          if (!security.safe) {
-            await updateStoredTokenSecurity(token.address, tokenChain, security, "unbounded");
-            console.warn(`Unbounded token rejected by CA security | chain=${tokenChain} | address=${token.address} | ${security.reasons.join("; ")}`);
-            continue;
-          }
-          const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
-          const social = await enrichSocial(securedToken);
-          if (social.mentionCheckFailed) continue;
-          const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
-          const { isNew } = await saveUnboundedToken(securedToken, social, athMarketCap);
-          const tokenKey = `${tokenChain}:${token.address}`;
-          if (isNew) newlyUnboundedTokens.add(tokenKey);
-          const recipientIds = group.userIds.length ? group.userIds : undefined;
-          if (isNew) unboundedNewCount++;
-          else unboundedKnownCount++;
-          if (newlyUnboundedTokens.has(tokenKey)) {
-            await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h ?? null }, "unbounded", recipientIds);
-            console.log(`Good Unbounded Token detected by GMGN | ${token.symbol ?? token.name ?? "Unknown token"} | ${token.address} | progress=${token.progress}`);
-            await notifyNewUnboundedToken({ ...securedToken, pumpUrl: tokenUrl(tokenChain, token.address), xMentionCount: social.xMentionCount ?? null, jumlah_volume: token.volume24h ?? null, athMarketCap: athMarketCap ?? null, createdAt: new Date() }, recipientIds);
-          }
-        } catch (error) {
-          console.error(`Could not save unbounded ${token.address}:`, error);
+    const dispatchedUnboundedTokens = new Set<string>();
+    for (const { group, token } of unboundedCandidates) {
+      try {
+        const tokenChain = token.chain;
+        if (isGmgnCoolingDown(group.apiKey)) {
+          cooldownDetected = true;
+          recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan dilewati karena GMGN cooldown"]);
+          continue;
         }
+        const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
+        if (isGmgnCoolingDown(group.apiKey)) {
+          cooldownDetected = true;
+          recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
+          continue;
+        }
+        if (!security.safe) {
+          recordScreening("unbounded", token, "security-rejected", security.reasons);
+          await updateStoredTokenSecurity(token.address, tokenChain, security, "unbounded");
+          console.warn(`Unbounded token rejected by CA security | chain=${tokenChain} | address=${token.address} | ${security.reasons.join("; ")}`);
+          continue;
+        }
+        const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
+        const social = await enrichSocial(securedToken);
+        if (social.mentionCheckFailed) {
+          recordScreening("unbounded", token, "incomplete", ["Pemeriksaan X mention tidak tersedia"]);
+          continue;
+        }
+        const { isNew } = await saveUnboundedToken(securedToken, social);
+        recordScreening("unbounded", token, "passed-screening", [], {
+          xMentionCount: social.xMentionCount ?? null,
+          jumlah_volume: token.volume24h ?? null
+        });
+        const tokenKey = `${tokenChain}:${token.address}`;
+        if (isNew) unboundedNewCount++;
+        else unboundedKnownCount++;
+        const shouldDispatch = isNew && !dispatchedUnboundedTokens.has(tokenKey);
+        const recipientIds = unboundedFeedRecipients.length ? unboundedFeedRecipients : undefined;
+        if (shouldDispatch) {
+          dispatchedUnboundedTokens.add(tokenKey);
+          console.log(`Good Unbounded Token detected by GMGN | ${token.symbol ?? token.name ?? "Unknown token"} | ${token.address} | progress=${token.progress}`);
+          await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h ?? null }, "unbounded", recipientIds);
+        }
+        const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
+        if (athMarketCap !== undefined) {
+          try {
+            await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "unbounded");
+          } catch (error) {
+            console.error(`Could not update unbounded token ATH for ${token.address}:`, error);
+          }
+        }
+        if (shouldDispatch) {
+          queueFeedNotification(`Unbounded feed notification for ${token.address}`, () =>
+            notifyNewUnboundedToken({ ...securedToken, pumpUrl: tokenUrl(tokenChain, token.address, token.launchpad), xMentionCount: social.xMentionCount ?? null, jumlah_volume: token.volume24h ?? null, athMarketCap: athMarketCap ?? null, createdAt: new Date() }, recipientIds)
+          );
+        }
+      } catch (error) {
+        recordScreening("unbounded", token, "incomplete", ["Gagal menyelesaikan pemeriksaan token"]);
+        console.error(`Could not save unbounded ${token.address}:`, error);
+      } finally {
+        progress.unboundedProcessed++;
+        publishProgress();
       }
     }
     console.log(`GMGN unbounded persistence | newly-discovered=${unboundedNewCount} | already-known=${unboundedKnownCount}`);
-    const stonkGroups = createCredentialGroups(feedConfigs, ["STONK", "ROBINHOOD"]);
-    if (stonkGroups.length) {
-      try {
-        const stonkTokens = await discoverStonkTokens();
-        let stonkRejectedCount = 0;
-        const stonkRejectedReasons = new Map<string, number>();
-        for (const group of stonkGroups) {
-          for (const token of stonkTokens) {
-            try {
-              if (isGmgnCoolingDown(group.apiKey)) {
-                cooldownDetected = true;
-                break;
-              }
-              const security = await checkTokenSecurity("sol", token.address, false, group.apiKey);
-              if (isGmgnCoolingDown(group.apiKey)) {
-                cooldownDetected = true;
-                break;
-              }
-              if (!security.safe) {
-                stonkRejectedCount += 1;
-                for (const reason of security.reasons) stonkRejectedReasons.set(reason, (stonkRejectedReasons.get(reason) ?? 0) + 1);
-                await updateStoredTokenSecurity(token.address, "sol", security, "unbounded");
-                await updateStoredTokenSecurity(token.address, "stonk", security, "unbounded");
-                continue;
-              }
-              const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
-              const social = await enrichSocial(securedToken);
-              if (social.mentionCheckFailed) continue;
-              const { isNew } = await saveUnboundedToken(securedToken, social);
-              const tokenKey = `stonk:${token.address}`;
-              if (isNew) newlyUnboundedTokens.add(tokenKey);
-              const recipientIds = group.userIds;
-              if (newlyUnboundedTokens.has(tokenKey)) {
-                await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h ?? null }, "unbounded", recipientIds);
-                await notifyNewUnboundedToken({ ...securedToken, pumpUrl: tokenUrl("sol", token.address, "stonkfun"), xMentionCount: social.xMentionCount ?? null, jumlah_volume: token.volume24h ?? null, athMarketCap: null, createdAt: new Date() }, recipientIds);
-              }
-            } catch (error) {
-              console.error(`Could not process Stonk token ${token.address}:`, error);
-            }
-          }
-        }
-        const reasons = [...stonkRejectedReasons.entries()].map(([reason, count]) => `${reason}=${count}`).join(", ");
-        console.log(`Stonk CA screening | candidates=${stonkTokens.length} | rejected=${stonkRejectedCount}${reasons ? ` | reasons: ${reasons}` : ""}`);
-      } catch (error) {
-        console.error("Stonk token feed failed:", error);
-      }
-    }
-    if (cooldownDetected) setGmgnCooldownStatus();
+    const completedAt = new Date();
+    setLatestScreeningReport({
+      completedAt,
+      entries: [...screeningStatusEntries.values()],
+      ...(cooldownDetected ? { warning: "Sebagian pemindaian dilewati karena GMGN sedang dalam masa cooldown." } : {})
+    });
   } catch (error) {
     console.error("Scan failed:", error);
     const message = `Screening failed: ${error instanceof Error ? error.message : "unknown error"}`;

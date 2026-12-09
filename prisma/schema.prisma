@@ -65,8 +65,9 @@ model Wallet {
 
 model UserFeedConfig {
   telegramId                              BigInt   @id
-  chain                                   String   @default("STONK")
+  chain                                   String   @default("SOLANA")
   gmgnApiKeyEncrypted                     String?
+  rugCheckApiKeyEncrypted                 String?
   activeSolanaWalletId                    String?
   activeRobinhoodWalletId                 String?
   completedTypes                          String   @default("completed")
@@ -81,6 +82,9 @@ model UserFeedConfig {
   completedMaxMarketCap                   Float    @default(0)
   completedMinVolume24h                    Float    @default(0)
   completedMinHolderCount                 Int      @default(0)
+  antiRugEnabled                          Boolean  @default(false)
+  antiRugMaxTop10HolderPercent             Float    @default(20)
+  antiRugMinLiquidityLockPercent           Float    @default(100)
   unboundedTypes                          String   @default("new_creation,near_completion")
   unboundedLimit                          Int      @default(80)
   unboundedMaxBundlerRate                 Float    @default(0.2)

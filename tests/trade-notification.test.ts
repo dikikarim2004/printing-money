@@ -54,6 +54,19 @@ test("auto-trade notifications stay below Telegram's message size limit", () => 
     error: "error detail ".repeat(1000)
   });
 
+  test("Anti-Rug block notification makes clear that no swap was sent and includes the reason", () => {
+    const message = formatAutoTradeNotification({
+      operation: "BUY",
+      tokenAddress: "TokenMint",
+      status: "BLOCKED",
+      diagnostics: [],
+      summary: "Automatic BUY blocked by Anti-Rug. FAIL: mint authority is active"
+    });
+
+    assert.match(message, /blocked before transaction; no swap was sent/);
+    assert.match(message, /mint authority is active/);
+  });
+
   assert.ok(message.length <= 3900);
   assert.match(message, /\[Details truncated\]$/);
 });
