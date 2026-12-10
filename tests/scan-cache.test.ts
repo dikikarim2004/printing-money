@@ -36,7 +36,7 @@ await chmod(cli, 0o755);
 process.env.GMGN_CLI_BIN = cli;
 process.env.GMGN_TEST_REQUEST_LOG = log;
 
-const { checkTokenSecurity, checkTokenSecurityForScan, discoverBondingCurveTokens } = await import("../src/gmgn.ts");
+const { checkTokenSecurity, checkTokenSecurityForScan, discoverBondingCurveTokens, isIncompleteSecurityResult } = await import("../src/gmgn.ts");
 
 const requestCount = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -69,9 +69,12 @@ test("an incomplete GMGN lookup is not kept as a scan verdict", async () => {
   const failed = await checkTokenSecurityForScan("sol", "scan-fail", "key-c");
   assert.equal(failed.safe, false);
   assert.match(failed.reasons.join(" "), /could not be completed/);
+  assert.equal(isIncompleteSecurityResult(failed), true);
   process.env.GMGN_TEST_MODE = "safe";
   assert.equal((await checkTokenSecurity("sol", "scan-fail", true, "key-c")).safe, true);
-  assert.equal((await checkTokenSecurityForScan("sol", "scan-fail", "key-c")).safe, true);
+  const recovered = await checkTokenSecurityForScan("sol", "scan-fail", "key-c");
+  assert.equal(recovered.safe, true);
+  assert.equal(isIncompleteSecurityResult(recovered), false);
 });
 
 test("DexScreener paid results are cached across discovery calls; failed checks are not", async () => {

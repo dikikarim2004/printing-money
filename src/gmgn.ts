@@ -129,6 +129,12 @@ export async function checkTokenSecurity(chain: string, address: string, forceFr
   return request;
 }
 
+// True when the result came from a failed/incomplete GMGN lookup (network error, CLI failure, cooldown) rather than a
+// real security verdict. Callers must not treat it as a rejection or write it to the database.
+export function isIncompleteSecurityResult(result: TokenSecurityResult): boolean {
+  return incompleteSecurityResults.has(result);
+}
+
 function pruneScanSecurityVerdicts(now: number): void {
   if (scanSecurityVerdicts.size <= SCAN_STATE_MAX_ENTRIES) return;
   for (const [key, verdict] of scanSecurityVerdicts) {
