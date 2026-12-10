@@ -12,9 +12,16 @@ const gmgnRequestQueues = new Map<string, Promise<void>>();
 let gmgnIpBlockedUntil = 0;
 let gmgnIpLastRequestAt = 0;
 let gmgnIpRequestQueue: Promise<void> = Promise.resolve();
-const MIN_GMGN_REQUEST_DELAY_MS = 10_000;
 const tokenSecurityCache = new Map<string, { expiresAt: number; result: TokenSecurityResult }>();
 const pendingTokenSecurity = new Map<string, Promise<TokenSecurityResult>>();
+
+// Results produced by a failed/incomplete GMGN call. They are tracked by identity so the scan-level verdict cache
+// below never keeps a transient failure for longer than the original short failure cache.
+const incompleteSecurityResults = new WeakSet<object>();
+type ScanSecurityVerdict = { expiresAt: number; seenAt: number; rejectStreak: number; result: TokenSecurityResult };
+const scanSecurityVerdicts = new Map<string, ScanSecurityVerdict>();
+const SCAN_STATE_MAX_ENTRIES = 5_000;
+const SCAN_STATE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export function gmgnCredentialScope(apiKey?: string): string {
   const effectiveApiKey = apiKey ?? config.GMGN_API_KEY;
@@ -56,7 +63,9 @@ async function runGmgn(args: string[], apiKey?: string): Promise<string> {
     try {
       const blockedUntil = Math.max(gmgnIpBlockedUntil, gmgnBlockedUntil.get(scope) ?? 0);
       if (Date.now() < blockedUntil) throw new Error(`GMGN request cooldown active until ${new Date(blockedUntil).toISOString()}`);
-      const requestDelayMs = Math.max(MIN_GMGN_REQUEST_DELAY_MS, config.GMGN_REQUEST_DELAY_MS);
+      // The gap between GMGN CLI calls is max(GMGN_REQUEST_DELAY_FLOOR_MS, GMGN_REQUEST_DELAY_MS).
+      // Both default to 10 s, which keeps the previous behaviour unless the operator lowers them deliberately.
+      const requestDelayMs = Math.max(config.GMGN_REQUEST_DELAY_FLOOR_MS, config.GMGN_REQUEST_DELAY_MS);
       const lastRequestAt = Math.max(gmgnIpLastRequestAt, gmgnLastRequestAt.get(scope) ?? 0);
       const waitMs = Math.max(0, requestDelayMs - (Date.now() - lastRequestAt));
       if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
@@ -108,7 +117,8 @@ export async function checkTokenSecurity(chain: string, address: string, forceFr
       return result;
     } catch (error) {
       console.error(`GMGN CA security check failed for ${chain}:${address}: ${safeGmgnErrorMessage(error, apiKey)}`);
-      const result = { safe: false, reasons: ["security check could not be completed"] };
+      const result: TokenSecurityResult = { safe: false, reasons: ["security check could not be completed"] };
+      incompleteSecurityResults.add(result);
       tokenSecurityCache.set(cacheKey, { expiresAt: Math.max(Date.now() + 30_000, gmgnBlockedUntil.get(credentialScope) ?? 0), result });
       return result;
     } finally {
@@ -117,6 +127,33 @@ export async function checkTokenSecurity(chain: string, address: string, forceFr
   })();
   pendingTokenSecurity.set(cacheKey, request);
   return request;
+}
+
+function pruneScanSecurityVerdicts(now: number): void {
+  if (scanSecurityVerdicts.size <= SCAN_STATE_MAX_ENTRIES) return;
+  for (const [key, verdict] of scanSecurityVerdicts) {
+    if (now - verdict.seenAt > SCAN_STATE_MAX_AGE_MS) scanSecurityVerdicts.delete(key);
+  }
+}
+
+// Security lookup for the background scan loop ONLY. A genuine verdict is reused instead of paying another
+// rate-limited GMGN call every scan cycle: "safe" verdicts for GMGN_SCAN_SAFE_CACHE_TTL_MS, and rejections with
+// exponential backoff (base * 2^(streak - 1), capped). Incomplete lookups (errors, cooldown) are never kept here.
+// Auto-buy and manual flows keep calling checkTokenSecurity directly, so their freshness rules are unchanged.
+export async function checkTokenSecurityForScan(chain: string, address: string, apiKey?: string): Promise<TokenSecurityResult> {
+  const key = `${gmgnCredentialScope(apiKey)}:${chain}:${address}`;
+  const cached = scanSecurityVerdicts.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.result;
+  const result = await checkTokenSecurity(chain, address, false, apiKey);
+  if (incompleteSecurityResults.has(result)) return result;
+  const checkedAt = Date.now();
+  const rejectStreak = result.safe ? 0 : (cached?.rejectStreak ?? 0) + 1;
+  const ttlMs = result.safe
+    ? config.GMGN_SCAN_SAFE_CACHE_TTL_MS
+    : Math.min(config.GMGN_SCAN_REJECT_CACHE_BASE_TTL_MS * 2 ** Math.min(rejectStreak - 1, 10), config.GMGN_SCAN_REJECT_CACHE_MAX_TTL_MS);
+  scanSecurityVerdicts.set(key, { expiresAt: checkedAt + ttlMs, seenAt: checkedAt, rejectStreak, result });
+  pruneScanSecurityVerdicts(checkedAt);
+  return result;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -224,14 +261,44 @@ async function isDexScreenerPaid(chain: string, address: string): Promise<DexPai
   }
 }
 
-// Concurrency=5 still triggered sustained HTTP 429s from DexScreener (observed live), so requests are now
-// issued strictly one at a time with spacing, targeting DexScreener's documented ~60 req/min public API limit.
-async function mapSequentialWithDelay<T, R>(items: T[], delayMs: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = [];
-  for (const item of items) {
-    results.push(await fn(item));
-    if (results.length < items.length) await new Promise((resolve) => setTimeout(resolve, delayMs));
+// Concurrency=5 still triggered sustained HTTP 429s from DexScreener (observed live), so network requests stay
+// strictly one at a time with spacing, targeting DexScreener's documented ~60 req/min public API limit.
+// Verified results are cached (paid: long, unpaid: short) so the same tokens are not re-checked every scan cycle;
+// cache hits cost no request and no delay. Failed checks (checked=false) are never cached.
+const dexPaidCache = new Map<string, { paid: boolean; expiresAt: number }>();
+let lastDexScreenerRequestAt = 0;
+
+function pruneDexPaidCache(now: number): void {
+  if (dexPaidCache.size <= SCAN_STATE_MAX_ENTRIES) return;
+  for (const [key, entry] of dexPaidCache) {
+    if (entry.expiresAt <= now) dexPaidCache.delete(key);
   }
+}
+
+async function isDexScreenerPaidCached(chain: string, address: string): Promise<DexPaidCheck> {
+  const chainId = DEXSCREENER_CHAIN_IDS[chain] ?? chain;
+  const key = `${chainId}:${address}`;
+  const cached = dexPaidCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return { paid: cached.paid, checked: true };
+  const waitMs = lastDexScreenerRequestAt + config.GMGN_DEXSCREENER_REQUEST_DELAY_MS - Date.now();
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  let result: DexPaidCheck;
+  try {
+    result = await isDexScreenerPaid(chain, address);
+  } finally {
+    lastDexScreenerRequestAt = Date.now();
+  }
+  if (result.checked) {
+    const ttlMs = result.paid ? config.GMGN_DEXSCREENER_PAID_CACHE_TTL_MS : config.GMGN_DEXSCREENER_UNPAID_CACHE_TTL_MS;
+    dexPaidCache.set(key, { paid: result.paid, expiresAt: Date.now() + ttlMs });
+    pruneDexPaidCache(Date.now());
+  }
+  return result;
+}
+
+async function checkDexPaidSequentially(chain: string, candidates: ReadonlyArray<{ address: string }>): Promise<DexPaidCheck[]> {
+  const results: DexPaidCheck[] = [];
+  for (const token of candidates) results.push(await isDexScreenerPaidCached(chain, token.address));
   return results;
 }
 
@@ -392,7 +459,7 @@ export async function discoverBondingCurveTokens(options: GmgnRuntimeOptions = {
     .filter((token): token is DiscoveredToken => token !== null))
     .slice(0, options.completedResultLimit ?? Number.POSITIVE_INFINITY);
   const dexPaidChecks = chain === config.GMGN_CHAIN
-    ? await mapSequentialWithDelay(candidates, config.GMGN_DEXSCREENER_REQUEST_DELAY_MS, (token) => isDexScreenerPaid(chain, token.address))
+    ? await checkDexPaidSequentially(chain, candidates)
     : candidates.map(() => ({ paid: true, checked: true }));
   const tokens = candidates.filter((_, index) => dexPaidChecks[index].paid && dexPaidChecks[index].checked);
   // "reliable" means every DexScreener check actually completed; a caller must not use an unreliable
@@ -471,7 +538,7 @@ export async function discoverUnboundedTokens(options: GmgnRuntimeOptions = {}):
     .filter((token): token is UnboundedDiscoveredToken => token !== null))
     .slice(0, options.unboundedResultLimit ?? Number.POSITIVE_INFINITY);
   const dexPaidChecks = chain === config.GMGN_CHAIN
-    ? await mapSequentialWithDelay(candidates, config.GMGN_DEXSCREENER_REQUEST_DELAY_MS, (token) => isDexScreenerPaid(chain, token.address))
+    ? await checkDexPaidSequentially(chain, candidates)
     : candidates.map(() => ({ paid: true, checked: true }));
   const tokens = candidates.filter((_, index) => dexPaidChecks[index].paid && dexPaidChecks[index].checked);
   const reliable = dexPaidChecks.every((check) => check.checked);

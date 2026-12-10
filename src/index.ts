@@ -1,6 +1,7 @@
 import { config } from "./config.js";
-import { checkTokenSecurity, discoverBondingCurveTokens, discoverUnboundedTokens, distributeLaunchpadLimit, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } from "./gmgn.js";
+import { checkTokenSecurityForScan, discoverBondingCurveTokens, discoverUnboundedTokens, distributeLaunchpadLimit, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } from "./gmgn.js";
 import { enrichSocial } from "./enrichment.js";
+import type { SocialEnrichment } from "./enrichment.js";
 import { ensureAllUserChainWallets, getUserFeedConfig, prisma, tokenUrl, getUnboundedVolumes, listUserFeedConfigs, saveToken, saveUnboundedToken, updateStoredAthMarketCap, updateStoredTokenSecurity } from "./repository.js";
 import { bot, notifyNewToken, notifyNewUnboundedToken, setLatestScreeningProgress, setLatestScreeningReport, setLatestScreeningStatus } from "./telegram.js";
 import { handleTokenForAutoTrade, startAutoTradeWorker } from "./autotrade.js";
@@ -10,7 +11,7 @@ import { resolveGmgnApiKey } from "./gmgn-credentials.js";
 import { getFeedFilterRejections } from "./feed-filters.js";
 import type { GmgnRuntimeOptions } from "./gmgn.js";
 import type { DiscoveredToken, UnboundedDiscoveredToken } from "./types.js";
-import type { FeedStage } from "./feed-filters.js";
+import type { FeedCandidate, FeedStage } from "./feed-filters.js";
 import type { ScreeningStatusEntry, ScreeningStatusProgress } from "./screening-status.js";
 
 let polling = false;
@@ -23,6 +24,54 @@ function queueFeedNotification(label: string, notify: () => Promise<void>): void
   feedNotificationQueue = feedNotificationQueue
     .then(notify)
     .catch((error) => console.error(`${label} failed:`, error));
+}
+
+// --- ATH refresh: kept off the critical path of the scan ---
+// The ATH lookup costs one rate-limited GMGN call per token. Instead of paying it for every candidate on every
+// cycle (before notifying), jobs are queued here and flushed at the end of the scan, newest tokens first,
+// at most SCREENING_MAX_ATH_PER_SCAN per cycle and at most once per SCREENING_ATH_REFRESH_MS per token.
+type AthJob = { stage: FeedStage; chain: string; address: string; totalSupply?: number; apiKey?: string; isNew: boolean };
+const athLastFetchedAt = new Map<string, number>();
+const pendingAthJobs = new Map<string, AthJob>();
+const ATH_STATE_MAX_ENTRIES = 5_000;
+const ATH_STATE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function queueAthRefresh(stage: FeedStage, chain: string, token: { address: string; totalSupply?: number }, apiKey: string | undefined, isNew: boolean): void {
+  if (!token.totalSupply) return;
+  const key = `${stage}:${chain}:${token.address}`;
+  const lastFetchedAt = athLastFetchedAt.get(key) ?? 0;
+  if (!isNew && Date.now() - lastFetchedAt < config.SCREENING_ATH_REFRESH_MS) return;
+  pendingAthJobs.set(key, { stage, chain, address: token.address, totalSupply: token.totalSupply, apiKey, isNew });
+}
+
+async function flushAthJobs(): Promise<void> {
+  const jobs = [...pendingAthJobs.values()]
+    .sort((a, b) => Number(b.isNew) - Number(a.isNew))
+    .slice(0, config.SCREENING_MAX_ATH_PER_SCAN);
+  pendingAthJobs.clear();
+  for (const job of jobs) {
+    if (isGmgnCoolingDown(job.apiKey)) break;
+    const athMarketCap = await fetchAthMarketCap(job.chain, job.address, job.totalSupply, job.apiKey);
+    athLastFetchedAt.set(`${job.stage}:${job.chain}:${job.address}`, Date.now());
+    if (athMarketCap === undefined) continue;
+    try {
+      await updateStoredAthMarketCap(job.address, job.chain, athMarketCap, job.stage);
+    } catch (error) {
+      console.error(`Could not update ${job.stage} token ATH for ${job.address}:`, error);
+    }
+  }
+  if (athLastFetchedAt.size > ATH_STATE_MAX_ENTRIES) {
+    const now = Date.now();
+    for (const [key, fetchedAt] of athLastFetchedAt) {
+      if (now - fetchedAt > ATH_STATE_MAX_AGE_MS) athLastFetchedAt.delete(key);
+    }
+  }
+}
+
+// Used only when SCREENING_PREFILTER=true: a candidate is worth the expensive GMGN security call only if at least one
+// user in the credential group could accept it. A group without feed rows accepts everything (nothing to filter on).
+function acceptedByAnyFeed(group: GmgnCredentialGroup, candidate: FeedCandidate, stage: FeedStage): boolean {
+  return !group.feeds.length || group.feeds.some((feed) => getFeedFilterRejections(feed, candidate, stage).length === 0);
 }
 
 function createCredentialGroups(feeds: FeedConfigRow[], allowedChains: readonly string[]): GmgnCredentialGroup[] {
@@ -222,12 +271,31 @@ async function scan(): Promise<void> {
     for (const { group, token } of completedCandidates) {
       try {
         const tokenChain = token.chain;
+        const tokenKey = `${tokenChain}:${token.address}`;
+        const preCompletionVolume = preCompletionVolumes.get(tokenKey);
         if (isGmgnCoolingDown(group.apiKey)) {
           cooldownDetected = true;
           recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan dilewati karena GMGN cooldown"]);
           continue;
         }
-        const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
+        // Optional (SCREENING_PREFILTER): run the free X-mention lookup and the user filters first, so tokens that no
+        // user could accept never spend rate-limited GMGN security/ATH calls. If the mention lookup failed the
+        // prefilter is skipped (never drop a token on missing data).
+        let prefetchedSocial: SocialEnrichment | undefined;
+        if (config.SCREENING_PREFILTER && group.feeds.length) {
+          prefetchedSocial = await enrichSocial(token);
+          if (!prefetchedSocial.mentionCheckFailed) {
+            const candidate: FeedCandidate = { ...token, xMentionCount: prefetchedSocial.xMentionCount ?? null, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null };
+            if (!acceptedByAnyFeed(group, candidate, "completed")) {
+              recordScreening("completed", token, "passed-screening", [], {
+                xMentionCount: prefetchedSocial.xMentionCount ?? null,
+                jumlah_volume: preCompletionVolume ?? token.volume24h ?? null
+              });
+              continue;
+            }
+          }
+        }
+        const security = await checkTokenSecurityForScan(tokenChain, token.address, group.apiKey);
         if (isGmgnCoolingDown(group.apiKey)) {
           cooldownDetected = true;
           recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
@@ -240,14 +308,12 @@ async function scan(): Promise<void> {
           continue;
         }
         const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
-        const social = await enrichSocial(securedToken);
-        const preCompletionVolume = preCompletionVolumes.get(`${tokenChain}:${token.address}`);
+        const social = prefetchedSocial ?? await enrichSocial(securedToken);
         const { isNew } = await saveToken(securedToken, social, preCompletionVolume);
         recordScreening("completed", token, "passed-screening", [], {
           xMentionCount: social.xMentionCount ?? null,
           jumlah_volume: preCompletionVolume ?? token.volume24h ?? null
         });
-        const tokenKey = `${tokenChain}:${token.address}`;
         if (isNew) newlyCompletedTokens.add(tokenKey);
         if (isNew) completedNewCount++;
         else completedKnownCount++;
@@ -256,13 +322,21 @@ async function scan(): Promise<void> {
         if (shouldDispatch) {
           await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: preCompletionVolume ?? token.volume24h ?? null }, "completed", recipientIds);
         }
-        const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
-        if (athMarketCap !== undefined) {
-          try {
-            await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "completed");
-          } catch (error) {
-            console.error(`Could not update completed token ATH for ${token.address}:`, error);
+        // By default the notification no longer waits for the ATH lookup; ATH is refreshed after the scan.
+        // SCREENING_NOTIFY_WAIT_FOR_ATH=true restores the previous "wait, then notify with ATH" behaviour for new tokens.
+        let athMarketCap: number | undefined;
+        if (shouldDispatch && config.SCREENING_NOTIFY_WAIT_FOR_ATH) {
+          athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
+          athLastFetchedAt.set(`completed:${tokenKey}`, Date.now());
+          if (athMarketCap !== undefined) {
+            try {
+              await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "completed");
+            } catch (error) {
+              console.error(`Could not update completed token ATH for ${token.address}:`, error);
+            }
           }
+        } else {
+          queueAthRefresh("completed", tokenChain, token, group.apiKey, isNew);
         }
         if (shouldDispatch) {
           queueFeedNotification(`Completed feed notification for ${token.address}`, () =>
@@ -327,12 +401,27 @@ async function scan(): Promise<void> {
     for (const { group, token } of unboundedCandidates) {
       try {
         const tokenChain = token.chain;
+        const tokenKey = `${tokenChain}:${token.address}`;
         if (isGmgnCoolingDown(group.apiKey)) {
           cooldownDetected = true;
           recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan dilewati karena GMGN cooldown"]);
           continue;
         }
-        const security = await checkTokenSecurity(tokenChain, token.address, false, group.apiKey);
+        let prefetchedSocial: SocialEnrichment | undefined;
+        if (config.SCREENING_PREFILTER && group.feeds.length) {
+          prefetchedSocial = await enrichSocial(token);
+          if (!prefetchedSocial.mentionCheckFailed) {
+            const candidate: FeedCandidate = { ...token, xMentionCount: prefetchedSocial.xMentionCount ?? null, jumlah_volume: token.volume24h ?? null };
+            if (!acceptedByAnyFeed(group, candidate, "unbounded")) {
+              recordScreening("unbounded", token, "passed-screening", [], {
+                xMentionCount: prefetchedSocial.xMentionCount ?? null,
+                jumlah_volume: token.volume24h ?? null
+              });
+              continue;
+            }
+          }
+        }
+        const security = await checkTokenSecurityForScan(tokenChain, token.address, group.apiKey);
         if (isGmgnCoolingDown(group.apiKey)) {
           cooldownDetected = true;
           recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
@@ -345,7 +434,7 @@ async function scan(): Promise<void> {
           continue;
         }
         const securedToken = { ...token, rawData: attachSecurityResult(token.rawData, security) };
-        const social = await enrichSocial(securedToken);
+        const social = prefetchedSocial ?? await enrichSocial(securedToken);
         if (social.mentionCheckFailed) {
           recordScreening("unbounded", token, "incomplete", ["Pemeriksaan X mention tidak tersedia"]);
           continue;
@@ -355,7 +444,6 @@ async function scan(): Promise<void> {
           xMentionCount: social.xMentionCount ?? null,
           jumlah_volume: token.volume24h ?? null
         });
-        const tokenKey = `${tokenChain}:${token.address}`;
         if (isNew) unboundedNewCount++;
         else unboundedKnownCount++;
         const shouldDispatch = isNew && !dispatchedUnboundedTokens.has(tokenKey);
@@ -365,13 +453,19 @@ async function scan(): Promise<void> {
           console.log(`Good Unbounded Token detected by GMGN | ${token.symbol ?? token.name ?? "Unknown token"} | ${token.address} | progress=${token.progress}`);
           await handleTokenForAutoTrade({ ...securedToken, xMentionCount: social.xMentionCount, jumlah_volume: token.volume24h ?? null }, "unbounded", recipientIds);
         }
-        const athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
-        if (athMarketCap !== undefined) {
-          try {
-            await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "unbounded");
-          } catch (error) {
-            console.error(`Could not update unbounded token ATH for ${token.address}:`, error);
+        let athMarketCap: number | undefined;
+        if (shouldDispatch && config.SCREENING_NOTIFY_WAIT_FOR_ATH) {
+          athMarketCap = await fetchAthMarketCap(tokenChain, token.address, token.totalSupply, group.apiKey);
+          athLastFetchedAt.set(`unbounded:${tokenKey}`, Date.now());
+          if (athMarketCap !== undefined) {
+            try {
+              await updateStoredAthMarketCap(token.address, tokenChain, athMarketCap, "unbounded");
+            } catch (error) {
+              console.error(`Could not update unbounded token ATH for ${token.address}:`, error);
+            }
           }
+        } else {
+          queueAthRefresh("unbounded", tokenChain, token, group.apiKey, isNew);
         }
         if (shouldDispatch) {
           queueFeedNotification(`Unbounded feed notification for ${token.address}`, () =>
@@ -393,6 +487,12 @@ async function scan(): Promise<void> {
       entries: [...screeningStatusEntries.values()],
       ...(cooldownDetected ? { warning: "Sebagian pemindaian dilewati karena GMGN sedang dalam masa cooldown." } : {})
     });
+    // ATH refresh runs after the report is published so it never delays discovery, security checks or notifications.
+    try {
+      await flushAthJobs();
+    } catch (error) {
+      console.error("ATH refresh failed:", error);
+    }
   } catch (error) {
     console.error("Scan failed:", error);
     const message = `Screening failed: ${error instanceof Error ? error.message : "unknown error"}`;
