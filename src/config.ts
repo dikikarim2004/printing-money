@@ -40,6 +40,24 @@ const schema = z.object({
   GMGN_UNBOUNDED_MAX_TOKEN_AGE_HOURS: z.coerce.number().positive().default(1),
   GMGN_UNBOUNDED_MIN_X_MENTIONS: z.coerce.number().int().nonnegative().default(1),
   GMGN_DEXSCREENER_REQUEST_DELAY_MS: z.coerce.number().int().nonnegative().default(1100),
+  // --- Screening speed-up settings (defaults keep the previous spacing behaviour) ---
+  // Lower bound for the gap between GMGN CLI calls. The effective gap is max(this, GMGN_REQUEST_DELAY_MS),
+  // so lower BOTH values together (e.g. 3000) to speed up. Defaults keep the previous fixed 10 s.
+  GMGN_REQUEST_DELAY_FLOOR_MS: z.coerce.number().int().min(1000).default(10_000),
+  // How long a completed GMGN security verdict is reused by the scan loop (does not affect manual/auto-buy checks).
+  GMGN_SCAN_SAFE_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(10 * 60 * 1000),
+  // Rejected tokens are re-checked with exponential backoff: base * 2^(consecutive rejections - 1), capped at max.
+  GMGN_SCAN_REJECT_CACHE_BASE_TTL_MS: z.coerce.number().int().nonnegative().default(60 * 1000),
+  GMGN_SCAN_REJECT_CACHE_MAX_TTL_MS: z.coerce.number().int().nonnegative().default(10 * 60 * 1000),
+  GMGN_DEXSCREENER_PAID_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(24 * 60 * 60 * 1000),
+  GMGN_DEXSCREENER_UNPAID_CACHE_TTL_MS: z.coerce.number().int().nonnegative().default(90 * 1000),
+  // When true, per-user feed filters run BEFORE the GMGN security call; tokens that no user's filters can accept
+  // are skipped (not saved, so they will not appear in /latest, /all, /unbounded until a user's filters accept them).
+  SCREENING_PREFILTER: envBoolean(false),
+  // When true, a new token's notification waits for the GMGN ATH lookup (previous behaviour).
+  SCREENING_NOTIFY_WAIT_FOR_ATH: envBoolean(false),
+  SCREENING_ATH_REFRESH_MS: z.coerce.number().int().nonnegative().default(10 * 60 * 1000),
+  SCREENING_MAX_ATH_PER_SCAN: z.coerce.number().int().nonnegative().default(3),
   SOLANA_RPC_URL: z.string().url().default("https://api.mainnet-beta.solana.com"),
   ROBINHOOD_RPC_URL: z.string().default(""),
   ROBINHOOD_TOKEN_URL_TEMPLATE: z.string().default("https://pump.fun/coin/{address}"),
