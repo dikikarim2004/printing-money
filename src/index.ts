@@ -1,5 +1,5 @@
 import { config } from "./config.js";
-import { checkTokenSecurityForScan, discoverBondingCurveTokens, discoverUnboundedTokens, distributeLaunchpadLimit, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } from "./gmgn.js";
+import { checkTokenSecurityForScan, isIncompleteSecurityResult, discoverBondingCurveTokens, discoverUnboundedTokens, distributeLaunchpadLimit, fetchAthMarketCap, gmgnCredentialScope, isGmgnCoolingDown, safeGmgnErrorMessage, sortGroupedTokensByVolume, sortTokensByVolumeDescending } from "./gmgn.js";
 import { enrichSocial } from "./enrichment.js";
 import type { SocialEnrichment } from "./enrichment.js";
 import { ensureAllUserChainWallets, getUserFeedConfig, prisma, tokenUrl, getUnboundedVolumes, listUserFeedConfigs, saveToken, saveUnboundedToken, updateStoredAthMarketCap, updateStoredTokenSecurity } from "./repository.js";
@@ -301,6 +301,11 @@ async function scan(): Promise<void> {
           recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
           continue;
         }
+        if (isIncompleteSecurityResult(security)) {
+          // A failed GMGN lookup is not a verdict: do not mark the token rejected or overwrite its stored security result.
+          recordScreening("completed", token, "incomplete", ["Pemeriksaan keamanan GMGN gagal; akan dicoba lagi"]);
+          continue;
+        }
         if (!security.safe) {
           recordScreening("completed", token, "security-rejected", security.reasons);
           await updateStoredTokenSecurity(token.address, tokenChain, security, "completed");
@@ -425,6 +430,11 @@ async function scan(): Promise<void> {
         if (isGmgnCoolingDown(group.apiKey)) {
           cooldownDetected = true;
           recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan tidak dapat diselesaikan karena GMGN cooldown"]);
+          continue;
+        }
+        if (isIncompleteSecurityResult(security)) {
+          // A failed GMGN lookup is not a verdict: do not mark the token rejected or overwrite its stored security result.
+          recordScreening("unbounded", token, "incomplete", ["Pemeriksaan keamanan GMGN gagal; akan dicoba lagi"]);
           continue;
         }
         if (!security.safe) {
